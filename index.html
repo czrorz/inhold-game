@@ -405,7 +405,6 @@ button:focus-visible{text-decoration:underline;text-underline-offset:4px}
 <p id="hover-tip" role="tooltip" hidden></p>
   <script type="text/plain" id="music-engine">
     /* Browser port of the version 16 generator in random_music_live.py. */
-    const RATE = 32000;
     const STEP = 60 / 128 / 2;
     const FRAMES = Math.round(8 * STEP * RATE);
     const TABLE_SIZE = 2048;
@@ -439,7 +438,31 @@ button:focus-visible{text-decoration:underline;text-underline-offset:4px}
       return chord.map(note => note === liftedNote ? note + 12 : note).sort((a, b) => a - b);
     });
     const OPENING_ACCOMPANIMENTS = ['drums', 'left', 'both'];
-    const TRANSITIONS = [[1, 4], [2, 4], [1, 3], [2, 4], [0, 1, 3]];
+    const CHORD_TRANSITIONS = CHORDS.map((chord, index) => {
+      let totalWeight = 0;
+      const choices = [];
+      for (const [nextIndex, nextChord] of CHORDS.entries()) {
+        if (nextIndex === index) continue;
+        const from = chord.filter(note => !nextChord.includes(note));
+        const to = nextChord.filter(note => !chord.includes(note));
+        const distance = from.reduce((sum, note, voice) => sum + Math.abs(note - to[voice]), 0);
+        // Each route starts with equal weight. Smaller movements earn a modest bonus.
+        totalWeight += 1 + 2 / (1 + from.length + distance);
+        const anticipations = [];
+        if (from.length > 1) {
+          for (const [voice, note] of from.entries()) {
+            const target = to[voice];
+            if (note <= 50 || target <= 50 || Math.abs(note - target) > 2) continue;
+            anticipations.push({
+              chord: chord.map(pitch => pitch === note ? target : pitch).sort((a, b) => a - b),
+              accentNotes: CHORD_ACCENT_NOTES[index].map(pitch => pitch === note ? target : pitch),
+            });
+          }
+        }
+        choices.push({ index: nextIndex, cumulativeWeight: totalWeight, anticipations });
+      }
+      return { choices, totalWeight };
+    });
     const OFFSETS = [0, 12, 19, 24];
     const PITCHES = [...new Set([...CHORDS, ...ALTERNATE_VOICINGS].flat())].sort((a, b) => a - b);
 
@@ -555,36 +578,79 @@ button:focus-visible{text-decoration:underline;text-underline-offset:4px}
 
     let requestedHarmonySeed;
 
+    function chooseChordTransition(index, rng) {
+      const { choices, totalWeight } = CHORD_TRANSITIONS[index];
+      const draw = rng.random() * totalWeight;
+      return choices.find(choice => draw < choice.cumulativeWeight);
+    }
+
     function* chords(rng, seed, opening, voicingRng, leftPitchRng, rightPitchRng) {
       let index = opening;
-      let originalIndex = opening;
       let harmonySeed = seed;
       let harmonicGains = harmonicGainsForSeed(seed);
-      let transitionRng;
+      let harmonyRng = new PythonRandom([...seedWords(seed), 0x63686f72]);
+      function refreshHarmonySeed() {
+        if (requestedHarmonySeed === harmonySeed) return;
+        harmonySeed = requestedHarmonySeed;
+        harmonyRng = new PythonRandom([...seedWords(harmonySeed), 0x63686f72]);
+        harmonicGains = harmonicGainsForSeed(harmonySeed);
+      }
       while (true) {
         const length = rng.integer(4, 8);
         const chord = CHORDS[index];
-        const alternateBars = Math.min(length - 2, voicingRng.choice([0, 0, 2, 3]));
-        const regularBars = length - alternateBars;
+        const accentNotes = CHORD_ACCENT_NOTES[index];
+        const chordGains = harmonicGains;
+        const ending = voicingRng.choice([
+          'plain', 'plain', 'plain', 'thin', 'octave', 'octave', 'anticipation', 'anticipation',
+        ]);
+        let endingBar = length;
+        let endingChord = chord;
+        let endingVoicing = chord;
+        let endingAccents = accentNotes;
+        let thinningNote;
+        let next;
+        if (ending === 'octave') {
+          endingBar = Math.max(2, length - voicingRng.integer(2, 3));
+          endingVoicing = ALTERNATE_VOICINGS[index];
+        } else if (ending === 'anticipation') {
+          endingBar = length - voicingRng.integer(1, 2);
+        } else if (ending === 'thin') {
+          const doubledNotes = chord.filter(note => chord.includes(note - 12, 1));
+          if (doubledNotes.length) {
+            thinningNote = voicingRng.choice(doubledNotes);
+            endingVoicing = chord.filter(note => note !== thinningNote);
+            endingBar = Math.max(2, length - voicingRng.integer(2, 3));
+          }
+        }
         const leftPitchChances = pluckPitchChances(leftPitchRng, length);
         const rightPitchChances = pluckPitchChances(rightPitchRng, length);
         for (let bar = 0; bar < length; bar++) {
-          const voicing = bar >= regularBars ? ALTERNATE_VOICINGS[index] : chord;
+          if (ending === 'anticipation' && bar === endingBar) {
+            refreshHarmonySeed();
+            next = chooseChordTransition(index, harmonyRng);
+            if (next.anticipations.length) {
+              const anticipation = voicingRng.choice(next.anticipations);
+              endingChord = anticipation.chord;
+              endingVoicing = endingChord;
+              endingAccents = anticipation.accentNotes;
+            }
+          }
+          const atEnding = bar >= endingBar;
           yield {
-            chord, voicing, harmonicGains,
+            chord: atEnding ? endingChord : chord,
+            voicing: atEnding ? endingVoicing : chord,
+            accentNotes: atEnding ? endingAccents : accentNotes,
+            thinningNote: bar === endingBar ? thinningNote : undefined,
+            harmonicGains: chordGains,
             startsChord: bar === 0,
             leftPitchChance: leftPitchChances[bar] ?? 0,
             rightPitchChance: rightPitchChances[bar] ?? 0,
           };
         }
-        // Keep the audition's shared random sequence for rhythm and chord lengths.
-        originalIndex = rng.choice(TRANSITIONS[originalIndex]);
-        if (requestedHarmonySeed !== harmonySeed) {
-          harmonySeed = requestedHarmonySeed;
-          transitionRng = new PythonRandom(seedWords(harmonySeed));
-          harmonicGains = harmonicGainsForSeed(harmonySeed);
-        }
-        index = transitionRng ? transitionRng.choice(TRANSITIONS[index]) : originalIndex;
+        // Keep the destination once a voice has already started moving toward it.
+        const redraw = requestedHarmonySeed !== harmonySeed && endingChord === chord;
+        refreshHarmonySeed();
+        index = (next && !redraw ? next : chooseChordTransition(index, harmonyRng)).index;
       }
     }
 
@@ -790,7 +856,7 @@ button:focus-visible{text-decoration:underline;text-underline-offset:4px}
         curve[i] = fade[Math.round((i - start) * scale)];
       }
       curve.fill(1, end);
-      return curve;
+      return { curve, start, end };
     }
 
     const chordEntryFades = [
@@ -814,7 +880,7 @@ button:focus-visible{text-decoration:underline;text-underline-offset:4px}
       tables.clear();
       for (const [slot, note] of chord.entries()) {
         const [levelPeriod, levelPhase] = motion.get(note)[0];
-        const depth = note === 40 ? 0.18 : 0.34;
+        const depth = slot === 0 ? 0.18 : 0.34;
         const level = (1 + depth * softTriangle(time / levelPeriod + levelPhase)) * swell;
         const weights = note <= 50 ? [0.46, 0.52, 0.36, 0.28] : [0.56, 0.42, 0.30, 0.19];
         const [first, second, third, fourth] = weights.map((weight, i) => {
@@ -831,7 +897,7 @@ button:focus-visible{text-decoration:underline;text-underline-offset:4px}
           power += sample * sample;
         }
         const pitchClass = note % 12;
-        const colorNote = pitchClass === 0 || pitchClass === 6; // C and F-sharp.
+        const colorNote = slot > 0 && (pitchClass === 0 || pitchClass === 6); // C and F-sharp above the bass.
         const voiceGain = colorNote ? colorGain : accentNotes.includes(note) ? accentGain : 1;
         const gain = level * 0.74 * voiceGain / Math.sqrt(power / TABLE_SIZE);
         for (let i = 0; i < TABLE_SIZE; i++) table[i] *= gain;
@@ -852,19 +918,34 @@ button:focus-visible{text-decoration:underline;text-underline-offset:4px}
       return phase >= TABLE_SIZE ? phase - TABLE_SIZE : phase;
     }
 
-    function mixChord(left, right, tables, previous, bar, change, vibrato) {
+    function mixChord(left, right, tables, previous, bar, change, vibrato, thinningNote) {
       const notes = [...new Set([...tables.keys(), ...previous.keys()])].sort((a, b) => a - b);
       const firstFrame = bar * FRAMES;
+      const bass = tables.keys().next().value;
+      const previousBass = previous.keys().next().value;
       for (const note of notes) {
         const previousTable = previous.get(note);
         const currentTable = tables.get(note);
         const start = previousTable ?? silence;
         const end = currentTable ?? silence;
+        const isBass = note === bass || note === previousBass;
         let transition = fade;
-        if (!currentTable) transition = chordExitFades[note % chordExitFades.length];
-        else if (!previousTable && previous.size) transition = chordEntryFades[note % chordEntryFades.length];
+        let firstSample = 0;
+        let lastSample = FRAMES;
+        if (!isBass && note !== thinningNote) {
+          if (!currentTable) {
+            const exit = chordExitFades[note % chordExitFades.length];
+            transition = exit.curve;
+            lastSample = exit.end;
+          } else if (!previousTable && previous.size) {
+            const entry = chordEntryFades[note % chordEntryFades.length];
+            transition = entry.curve;
+            firstSample = entry.start;
+          }
+        }
         for (let i = 0; i < change.length; i++) change[i] = end[i] - start[i];
-        const volume = ({40: 0.093, 47: 0.041, 48: 0.046, 50: 0.050}[note] ?? 0.060) * CHORD_GAIN;
+        const voiceVolume = {47: 0.041, 48: 0.046, 50: 0.050}[note] ?? 0.060;
+        const volume = (isBass ? 0.093 : voiceVolume) * CHORD_GAIN;
         const pan = note <= 50 ? 0 : (note % 5 - 2) * 0.19;
         const angle = (pan + 1) * Math.PI / 4;
         const gainL = volume * Math.cos(angle);
@@ -872,12 +953,13 @@ button:focus-visible{text-decoration:underline;text-underline-offset:4px}
         const delta = TABLE_SIZE / RATE * 440 * 2 ** ((note - 69) / 12);
         const deltaL = delta * 1.002;
         const deltaR = delta * 0.998;
-        let phase = (firstFrame * delta + note * 71) % TABLE_SIZE;
-        let phaseL = (firstFrame * deltaL + note * 97) % TABLE_SIZE;
-        let phaseR = (firstFrame * deltaR + note * 53) % TABLE_SIZE;
+        const voiceStart = firstFrame + firstSample;
+        let phase = (voiceStart * delta + note * 71) % TABLE_SIZE;
+        let phaseL = (voiceStart * deltaL + note * 97) % TABLE_SIZE;
+        let phaseR = (voiceStart * deltaR + note * 53) % TABLE_SIZE;
         const bendsNote = vibrato?.note === note &&
-          vibrato.start < firstFrame + FRAMES && vibrato.end > firstFrame;
-        for (let i = 0; i < FRAMES; i++) {
+          vibrato.start < firstFrame + lastSample && vibrato.end > voiceStart;
+        for (let i = firstSample; i < lastSample; i++) {
           const blend = transition[i];
           let bodyPhase = phase, widePhaseL = phaseL, widePhaseR = phaseR;
           if (bendsNote) {
@@ -1181,7 +1263,7 @@ button:focus-visible{text-decoration:underline;text-underline-offset:4px}
       let slowL = 0, brightL = 0, slowR = 0, brightR = 0;
 
       return function nextBar(left, right) {
-        const { chord, voicing, harmonicGains, startsChord, leftPitchChance, rightPitchChance } = harmony.next().value;
+        const { chord, voicing, accentNotes, thinningNote, harmonicGains, startsChord, leftPitchChance, rightPitchChance } = harmony.next().value;
         if (startsChord && chordsUntilVibrato-- === 0) {
           chordsUntilVibrato = 3 + Math.floor(Math.random() * 4);
           const start = bar * FRAMES + Math.round((2 + Math.random()) * RATE);
@@ -1209,11 +1291,10 @@ button:focus-visible{text-decoration:underline;text-underline-offset:4px}
         left.fill(0);
         right.fill(0);
         const time = (bar + 1) * FRAMES / RATE;
-        const accentNotes = CHORD_ACCENT_NOTES[CHORDS.indexOf(chord)]
-          .map(note => voicing.includes(note) ? note : note + 12);
+        const voicedAccents = accentNotes.map(note => voicing.includes(note) ? note : note + 12);
         const colorAmount = 0.625 + 0.375 * softTriangle(time / chordColorPeriod + chordColorPhase);
-        const tables = chordTables(voicing, accentNotes, colorAmount, time, motion, harmonicGains, tableBanks[bar % 2]);
-        mixChord(left, right, tables, tableBanks[(bar + 1) % 2].tables, bar, change, vibrato);
+        const tables = chordTables(voicing, voicedAccents, colorAmount, time, motion, harmonicGains, tableBanks[bar % 2]);
+        mixChord(left, right, tables, tableBanks[(bar + 1) % 2].tables, bar, change, vibrato, thinningNote);
 
         const noiseLevel = 0.05 + 0.003 * softTriangle(time / 14 + 0.37);
         const noiseColor = noiseColorPlan.next().value;
@@ -2522,7 +2603,7 @@ function releaseExchangePart(event) {
   delete edit.drag;
   refresh();
 }
-function drawExchange() {
+function drawExchange(dirty) {
   const {cards,draft,drag}=potionChoice.edit;
   for (const [index,card] of cards.entries()) {
     const {frame,anchor}=cardEditSlot(card);
@@ -2532,6 +2613,7 @@ function drawExchange() {
       const cellPicked=picked.has(key(x,y));
       if (cellPicked&&picked.size===EXCHANGE_SIZE) continue;
       const xx=anchor.x+x, yy=anchor.y+y;
+      if (dirty&&!dirty.has(key(xx,yy))) continue;
       ctx.fillStyle=cellPicked?'#a68b50':boardColors.cardOutside;
       square(ctx,xx,yy,unit,pixelRatio);
     }
@@ -2543,7 +2625,9 @@ function drawExchange() {
     const color=dragColor(upgradeColors.fragment,drag?.side===side);
     for (const cell of editPart(side)) {
       const x=px+cell.x, y=py+cell.y;
-      ctx.fillStyle=filled.has(key(x,y))?upgradeColors.overlap:color;
+      const id=key(x,y);
+      if (dirty&&!dirty.has(id)) continue;
+      ctx.fillStyle=filled.has(id)?upgradeColors.overlap:color;
       square(ctx,x,y,unit,pixelRatio);
     }
   }
@@ -2825,10 +2909,10 @@ function chooseScoutRound(round,freeOption) {
   else refresh();
   showScout(round);
 }
-function drawPotionOverlay() {
+function drawPotionOverlay(dirty) {
   if (!potionChoice||POTIONS[potionChoice.id].overlap) return;
   if (potionChoice.id==='moveCell'&&potionChoice.edit) {drawMoveCell();return;}
-  if (potionChoice.id==='exchange'&&potionChoice.edit) {drawExchange();return;}
+  if (potionChoice.id==='exchange'&&potionChoice.edit) {drawExchange(dirty);return;}
   const selectedPieces=run.pieces.filter(piece=>potionChoice.targets.includes(piece.id));
   ctx.save();
   const previewAtHome=potionChoice.id==='cut';
@@ -5121,7 +5205,7 @@ function upcomingPreviewEnemies() {
   }
   return run.scouted ? prepared : prepared.slice(0,Math.floor(prepared.length/2));
 }
-function drawUpcomingEnemies() {
+function drawUpcomingEnemies(dirty,dirtyBounds) {
   const known=Boolean(run.scouted);
   const cellPixels=Math.round(unit*pixelRatio);
   ctx.save();
@@ -5130,10 +5214,16 @@ function drawUpcomingEnemies() {
   for (const enemy of upcomingPreviewEnemies()) {
     const {x,y}=slotPosition(enemy,true,enemyTrayOffset);
     const {image,cells}=enemyArtwork(enemy,cellPixels,run,{round:run.round+1,known,tint:'outside'});
+    if (dirtyBounds&&(x>dirtyBounds.right||y>dirtyBounds.bottom||
+        x+image.width/cellPixels<=dirtyBounds.left||y+image.height/cellPixels<=dirtyBounds.top)) continue;
     ctx.drawImage(image,x*unit,y*unit,image.width/pixelRatio,image.height/pixelRatio);
-    for (const cell of cells) boardCursorCells.add(key(x+cell.x,y+cell.y));
+    for (const cell of cells) {
+      const id=key(x+cell.x,y+cell.y);
+      if (!dirty||dirty.has(id)) boardCursorCells.add(id);
+    }
     for (const id of enemy.pickups?.keys()??[]) {
       const [u,v]=id.split(',').map(Number);
+      if (dirty&&!dirty.has(key(x+u,y+v))) continue;
       drawPickup({x:x+u,y:y+v,collected:false});
     }
   }
@@ -5330,13 +5420,38 @@ function draw(fade=null,partialDrag=false,previewResult=null,dirtyCells=null) {
   const upgrading=boardRun.phase==='reward';
   const previewEnemies=potionChoice?.id==='xor' ? overlap : [];
   const trackedDrag=!showingSettlement&&!upgrading&&canTrackBattleDrag() ? drag : null;
+  const exchangeDrag=!showingSettlement&&!upgrading&&potionChoice?.id==='exchange' ? potionChoice.edit?.drag : null;
+  const editorDrag=upgrading ? upgradeDrag : exchangeDrag;
+  const movingUpgradeCells=upgrading&&upgradeDrag?.moved ? upgradeDrag.proposal?.clipped??upgradeDrag.cells : null;
   const includeEdges=Boolean(run.edgeRetentionActive);
-  const current=upgrading ? null : fade?.result||previewResult||
+  const current=upgrading ? null : fade?.result||previewResult||(partialDrag&&exchangeDrag?.previewResult)||
     (trackedDrag ? dragPreview(boardRun,trackedDrag,includeEdges,partialDrag&&!potionChoice ? trackedDrag.painted : null) :
       settlement(boardRun,true,previewEnemies,undefined,undefined,{includeEdges}));
-  const dirty=dirtyCells??(partialDrag&&trackedDrag?.painted
+  let dirty=dirtyCells??(partialDrag&&trackedDrag?.painted
     ? changedDragCells(trackedDrag.painted,current,trackedDrag)
     : null);
+  if (editorDrag) {
+    let origin, cells;
+    if (exchangeDrag) {
+      origin=partDrawOffset(exchangeDrag.side);
+      cells=potionChoice.edit.draft.taken[exchangeDrag.side];
+      exchangeDrag.previewResult=current;
+    } else if (movingUpgradeCells) {
+      origin=upgradeDrag.origin;
+      cells=movingUpgradeCells;
+    } else {
+      const placement=run.reward.placements.find(item=>item.fragment===upgradeDrag.fragment);
+      origin=placement?.origin;
+      cells=placement?.fragmentCells;
+    }
+    const footprint=new Set();
+    if (origin) for (const [x,y] of cells) footprint.add(key(origin[0]+x,origin[1]+y));
+    if (partialDrag&&editorDrag.paintedCells) {
+      dirty=new Set([...editorDrag.paintedCells,...footprint]);
+      if (!dirty.size) return current;
+    }
+    editorDrag.paintedCells=footprint;
+  }
   const cellPixels=Math.round(unit*pixelRatio);
   let dirtyBounds;
   ctx.resetTransform();
@@ -5363,7 +5478,8 @@ function draw(fade=null,partialDrag=false,previewResult=null,dirtyCells=null) {
   ctx.fillRect(FIELD.x*unit,FIELD.y*unit,FIELD.size*unit,FIELD.size*unit);
   drawCardPieces(boardRun,showingSettlement,dirty,dirtyBounds);
   if (upgrading) {
-    drawUpgrade();
+    drawUpgrade(dirty,dirtyBounds,movingUpgradeCells);
+    if (dirty) ctx.restore();
     return;
   }
   if (boardRun===run&&!showingSettlement) {
@@ -5504,7 +5620,7 @@ function draw(fade=null,partialDrag=false,previewResult=null,dirtyCells=null) {
       ctx.fillRect((x+dx)*unit-dx*pixel,(y+dy)*unit-dy*pixel,dx?2*pixel:unit,dy?2*pixel:unit);
     }
     if (showHeldPieceOutline&&trackedDrag&&!potionChoice) drawPieceOutline(trackedDrag.piece,dirty);
-    drawPotionOverlay();
+    drawPotionOverlay(dirty);
   }
   if (dirty) ctx.restore();
   if (trackedDrag) {
@@ -5522,6 +5638,10 @@ function updateLife() {
   const text=String(displayedHp??run.hp);
   if (life.textContent!==text) life.textContent=text;
 }
+function updateHint(text) {
+  const hint=$('hint-text');
+  if (hint.textContent!==text) hint.textContent=text;
+}
 function updatePlacementStatus() {
   const {count,limit,overLimit}=deployment(run);
   const usage=$('usage');
@@ -5532,9 +5652,7 @@ function updatePlacementStatus() {
   const disabled=String(overLimit);
   if (settle.getAttribute('aria-disabled')!==disabled) settle.setAttribute('aria-disabled',disabled);
   if (!overLimit) showLimitHint=false;
-  const hint=$('hint-text');
-  const text=run.phase==='reward' ? upgradeHint() : showLimitHint ? message('tooMany',count-limit) : giftNotice ? message('newCard') : '';
-  if (hint.textContent!==text) hint.textContent=text;
+  updateHint(run.phase==='reward' ? upgradeHint() : showLimitHint ? message('tooMany',count-limit) : giftNotice ? message('newCard') : '');
 }
 function updateStatus() {
   const level=$('level');
@@ -5575,7 +5693,10 @@ function scheduleDragDraw(full=false) {
         drag.placementState=state;
       }
     } else if (full) refresh();
-    else draw();
+    else {
+      draw(null,true);
+      if (upgradeDrag) updateHint(upgradeHint());
+    }
   });
 }
 
@@ -6083,8 +6204,10 @@ function showInfo(title,content,buttons) {
 }
 $('help').onclick=()=>showInfo('help',battleHelpParagraphs(),[['close']]);
 
+const MUSIC_SAMPLE_RATE=32000;
 const MUSIC_LOOKAHEAD=3.5;
 const MUSIC_FADE=.05;
+const MUSIC_BUFFER_FADE=.012;
 const DEFAULT_MUSIC_VOLUME=10**(-3/20);
 let musicEnabled=false, musicVolume=DEFAULT_MUSIC_VOLUME, musicSession=null;
 
@@ -6140,12 +6263,37 @@ function requestMusicBar(session) {
 }
 
 function scheduleMusicBar(session,audio) {
-  const source=session.context.createBufferSource();
+  const {context}=session;
+  const start=session.nextTime;
+  const end=start+audio.duration;
+  const fadeOutStart=end-MUSIC_BUFFER_FADE;
+  const previous=session.bufferTail;
+  const joined=previous?.end===start&&context.currentTime<previous.fadeOutStart;
+  if (joined) previous.gain.cancelScheduledValues(previous.fadeOutStart);
+
+  const envelope=context.createGain();
+  const {gain}=envelope;
+  // Leave the tail fade in place until a contiguous successor is actually queued.
+  if (previous&&!joined) {
+    gain.setValueAtTime(0,start);
+    gain.linearRampToValueAtTime(1,start+MUSIC_BUFFER_FADE);
+  }
+  gain.setValueAtTime(1,fadeOutStart);
+  gain.linearRampToValueAtTime(0,end);
+  envelope.connect(session.output);
+
+  const source=context.createBufferSource();
   source.buffer=audio;
-  source.connect(session.output);
-  source.onended=()=>source.disconnect();
-  source.start(session.nextTime);
-  session.nextTime+=audio.duration;
+  source.connect(envelope);
+  source.onended=()=>{source.disconnect();envelope.disconnect();};
+  source.start(start);
+  session.bufferTail={end,fadeOutStart,gain};
+  session.nextTime=end;
+}
+
+function alignedMusicTime(context,delay) {
+  const rate=context.sampleRate;
+  return Math.ceil((context.currentTime+delay)*rate)/rate;
 }
 
 function fadeMusic(session,volume,start=session.context.currentTime) {
@@ -6180,13 +6328,21 @@ async function startMusic() {
   musicSession=session;
   try {
     const AudioEngine=window.AudioContext||window.webkitAudioContext;
-    const context=session.context=new AudioEngine();
+    let context;
+    try {
+      context=new AudioEngine({sampleRate:MUSIC_SAMPLE_RATE});
+    } catch (error) {
+      if (error.name!=='NotSupportedError') throw error;
+      context=new AudioEngine();
+    }
+    session.context=context;
     const output=session.output=context.createGain();
     output.gain.value=0;
     output.connect(context.destination);
     await context.resume();
     if (musicSession!==session) return;
-    session.url=URL.createObjectURL(new Blob([$('music-engine').textContent],{type:'text/javascript'}));
+    const workerCode=[`const RATE=${MUSIC_SAMPLE_RATE};\n`,$('music-engine').textContent];
+    session.url=URL.createObjectURL(new Blob(workerCode,{type:'text/javascript'}));
     const worker=session.worker=new Worker(session.url);
     let firstBar=null;
     worker.onmessage=({data})=>{
@@ -6215,11 +6371,11 @@ async function startMusic() {
             requestMusicBar(session);
             return;
           }
-          session.nextTime=context.currentTime+.09;
+          session.nextTime=alignedMusicTime(context,.09);
           if (musicEnabled) fadeMusic(session,musicVolume,session.nextTime);
           scheduleMusicBar(session,firstBar);
           firstBar=null;
-        } else if (session.nextTime<context.currentTime) session.nextTime=context.currentTime+.06;
+        } else if (session.nextTime<context.currentTime) session.nextTime=alignedMusicTime(context,.06);
         scheduleMusicBar(session,audio);
         requestMusicBar(session);
       } catch (error) {
@@ -6966,7 +7122,7 @@ function moveFragmentDrag(event,force=false) {
 }
 frame.addEventListener('pointermove',event=>{
   if (upgradeDrag?.id!==event.pointerId) return;
-  if (moveFragmentDrag(event)) scheduleDragDraw(true);
+  if (moveFragmentDrag(event)) scheduleDragDraw();
 });
 function releaseFragment(event) {
   if (upgradeDrag?.id!==event.pointerId) return;
@@ -7063,32 +7219,29 @@ function applyQuickUpgrades() {
     if (remainingUpgrades(card)<=0) targets.splice(targetIndex,1);
   }
 }
-function drawUpgradeFragment(cells,[x,y],held,occupied) {
+function drawUpgradeFragment(cells,[x,y],held,occupied,dirty) {
   const color=dragColor(upgradeColors.fragment,held);
   for (const [u,v] of cells) {
     const xx=x+u, yy=y+v;
     const id=key(xx,yy);
-    const overlap=!held&&occupied?.has(id);
+    const overlap=!held&&occupied.has(id);
+    occupied.add(id);
+    if (dirty&&!dirty.has(id)) continue;
     ctx.fillStyle=overlap ? upgradeColors.overlap : color;
     square(ctx,xx,yy,unit,pixelRatio);
-    occupied?.add(id);
   }
 }
-function drawUpgrade() {
-  drawUpcomingEnemies();
+function drawUpgrade(dirty,dirtyBounds,movingCells) {
+  drawUpcomingEnemies(dirty,dirtyBounds);
 
   const cards=run.pieces.filter(piece=>piece.kind==='card');
   const occupied=new Set(cards.flatMap(card=>card.cells.map(([x,y])=>key(card.x+x,card.y+y))));
-  const moving=upgradeDrag?.moved ? upgradeDrag : null;
   for (const placement of run.reward.placements) {
-    if (placement.fragment===moving?.fragment) continue;
+    if (movingCells&&placement.fragment===upgradeDrag.fragment) continue;
     const held=placement.fragment===upgradeDrag?.fragment&&!upgradeDrag.fromOptions;
-    drawUpgradeFragment(placement.fragmentCells,placement.origin,held,occupied);
+    drawUpgradeFragment(placement.fragmentCells,placement.origin,held,occupied,dirty);
   }
-  if (moving) {
-    const {cells,origin,proposal}=moving;
-    drawUpgradeFragment(proposal?.clipped??cells,origin,true,occupied);
-  }
+  if (movingCells) drawUpgradeFragment(movingCells,upgradeDrag.origin,true,occupied,dirty);
   ctx.save();
   const fontSize=Math.min(13,unit*.82);
   ctx.font=fontSize+'px "Inhold Pixel", monospace';
