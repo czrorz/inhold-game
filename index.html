@@ -137,7 +137,7 @@ html,body{overflow:hidden;overscroll-behavior:none}
 #music-toggle[aria-pressed="false"] .music-note{mask:url(#music-slash-cutout)}
 #music-toggle[aria-pressed="false"] .music-slash{visibility:visible}
 .flat:hover,.quiet:hover:not(:disabled),#equip-help:hover,#info button:hover,
-.restart-choice:hover,.settings-choice:hover,.opening-mode .restart-choice:has(input:checked),
+.restart-choice:hover,.opening-mode .restart-choice:has(input:checked),
 .settings-choice:has(input:checked){text-decoration:underline;text-underline-offset:4px}
 #metrics{display:grid;grid-template-columns:1fr auto 1fr;align-items:baseline;gap:4px;color:#555;font-size:16px;line-height:1.1}
 .stat{min-width:0;font-variant-numeric:tabular-nums;white-space:nowrap}
@@ -163,6 +163,10 @@ html,body{overflow:hidden;overscroll-behavior:none}
 #hint::before{content:attr(data-reserve);visibility:hidden}
 #hint:has(#coverage-notice:not(:empty)) #hint-text{visibility:hidden}
 #coverage-notice{position:absolute;inset-inline:0;bottom:calc(6px - var(--hint-gap,0px));color:#555;font-size:16px;line-height:1;font-variant-numeric:tabular-nums}
+#frame[data-phase="battle"] :is(#hud,#hint,#settle,#equip-bar),
+#frame[data-phase="battle"] ~ #hover-tip{transition:filter 180ms ease-out}
+#frame[data-battle-ui-fade] :is(#hud,#hint,#settle,#equip-bar),
+#frame[data-battle-ui-fade] ~ #hover-tip{filter:opacity(0);visibility:hidden;transition:filter 5s linear,visibility 0s 5s}
 dialog{background:var(--surround);color:var(--ink);padding:27px;width:480px;max-height:calc(.95 * var(--game-height,100dvh));overflow:auto}
 dialog::backdrop{background:#3336}h1,h2,p{margin:0}h1,h2,h3{font-weight:400}h1,h2{line-height:1.2}h2{font-size:24px}dialog p{color:var(--muted);font-size:13px;line-height:1.55}dialog p+p{margin-top:7px}.dialog-body{margin:14px 0 20px}.actions{display:flex;justify-content:flex-end;align-items:center;gap:10px}
 .panel-close{display:grid;place-items:center;position:relative;flex:none;width:28px;height:28px;padding:0;background:transparent;color:var(--muted)}
@@ -1644,6 +1648,7 @@ const MESSAGES = {
     gameName:'函',
     language:'EN', switchLanguage:'切换到英文', help:'玩法', guide:'图鉴', potionGuide:'道具图鉴', restart:'重开',
     music:'音乐', musicVolume:'音量', settings:'设置', heldPieceOutline:'按住牌时显示轮廓',
+    autoHideBattleUi:'自动隐藏外围界面',
     standard:'标准', advanced:'进阶', experiment:'实验',
     confirm:'确认',
     status:'状态', round:'场次', life:'剩余生命', deployment:'已摆放', deploymentTitle:'已摆放 / 摆放上限',
@@ -1674,6 +1679,7 @@ const MESSAGES = {
     gameName:'Inhold',
     language:'中', switchLanguage:'Switch to Chinese', help:'Help', guide:'Codex', potionGuide:'Item Codex', restart:'Restart',
     music:'Music', musicVolume:'Volume', settings:'Settings', heldPieceOutline:'Outline tiles while held',
+    autoHideBattleUi:'Auto-hide battle UI',
     standard:'Standard', advanced:'Advanced', experiment:'Experiment',
     confirm:'Confirm',
     status:'Status', round:'Round', life:'Life remaining', deployment:'Tiles placed', deploymentTitle:'Tiles placed / tile limit',
@@ -4358,6 +4364,7 @@ function nextRound(run) {
 
 const SAVE_SLOT_COUNT=5, ACTIVE_SAVE_KEY='inhold.activeSlot';
 const HELD_PIECE_OUTLINE_KEY='inhold.heldPieceOutline';
+const AUTO_HIDE_BATTLE_UI_KEY='inhold.autoHideBattleUi';
 const MUSIC_ENABLED_KEY='inhold.musicEnabled';
 const MUSIC_VOLUME_KEY='inhold.musicVolume';
 const SEED_RECORDS_KEY='inhold.seedRecords', SEED_RECORD_LIMIT=1000;
@@ -4673,6 +4680,7 @@ let coverageNoticeAnimation=null;
 let settleAfterGiftAt=0;
 let displayedHp=null;
 let showHeldPieceOutline=true;
+let autoHideBattleUi=true;
 const DISSOLVE_PATTERNS=8;
 const dissolveFrames=new Map();
 let upgradeDrag=null;
@@ -4916,8 +4924,13 @@ function positionTrays(offset,enemyOffset=enemyTrayOffset) {
     }
   }
 }
-function resize({revealEnemy}={}) {
+function updateFramePhase() {
+  if (frame.dataset.phase===run.phase) return;
+  restoreBattleUi();
   frame.dataset.phase=run.phase;
+}
+function resize({revealEnemy}={}) {
+  updateFramePhase();
   $('hint').dataset.reserve=run.phase==='reward'?message('upgradeHint'):message('tooMany',2);
   const {width,height,ratio,deviceRatio,cellPixels,scale,columns,leftColumn,boardLeft,boardTop,rails}=viewFor();
   potionRailLayout=rails;
@@ -5666,7 +5679,8 @@ function updatePlacementStatus() {
 }
 function updateStatus() {
   const level=$('level');
-  if (frame.dataset.phase!==run.phase) frame.dataset.phase=run.phase;
+  updateFramePhase();
+  startBattleUiIdleWait();
   const levelText=String(run.round).padStart(2,'0');
   if (level.textContent!==levelText) level.textContent=levelText;
   $('save-slots').disabled=locked;
@@ -5845,6 +5859,83 @@ function returnToSlot(piece) {
   Object.assign(piece,piece.home);
 }
 function battleReady() {return run.phase==='battle'&&!locked&&!$('info').open;}
+
+const BATTLE_UI_FADE_DELAY=5000;
+let battleUiFieldTimer=0, battleUiIdleTimer=0, battleUiLastMove=0;
+let battleUiFieldDeadline=Infinity, battleUiFadeStart=0;
+function canFadeBattleUi() {
+  return autoHideBattleUi&&!frame.inert&&!frame.hasAttribute('data-battle-ui-fade')&&battleReady();
+}
+function cancelBattleUiFadeWaits() {
+  clearTimeout(battleUiFieldTimer);
+  clearTimeout(battleUiIdleTimer);
+  battleUiFieldTimer=battleUiIdleTimer=0;
+  battleUiFieldDeadline=Infinity;
+}
+function restoreBattleUi() {
+  cancelBattleUiFadeWaits();
+  battleUiFadeStart=0;
+  delete frame.dataset.battleUiFade;
+}
+function syncBattleUiFadeProgress() {
+  const elapsed=performance.now()-battleUiFadeStart;
+  for (const element of [$('hud'),$('hint'),$('settle'),$('equip-bar'),hoverTip]) {
+    for (const transition of element.getAnimations()) {
+      if (transition.transitionProperty!=='filter'&&transition.transitionProperty!=='visibility') continue;
+      if (elapsed>(transition.currentTime??0)) transition.currentTime=elapsed;
+    }
+  }
+}
+function fadeBattleUi(startTime) {
+  cancelBattleUiFadeWaits();
+  if (!canFadeBattleUi()) return;
+  battleUiFadeStart=startTime;
+  frame.dataset.battleUiFade='';
+  syncBattleUiFadeProgress();
+}
+function checkBattleUiIdle() {
+  battleUiIdleTimer=0;
+  if (!canFadeBattleUi()) return;
+  const deadline=battleUiLastMove+BATTLE_UI_FADE_DELAY;
+  const remaining=deadline-performance.now();
+  if (remaining>0) battleUiIdleTimer=setTimeout(checkBattleUiIdle,remaining);
+  else fadeBattleUi(deadline);
+}
+function startBattleUiIdleWait() {
+  if (battleUiIdleTimer||!canFadeBattleUi()) return;
+  battleUiLastMove=performance.now();
+  battleUiIdleTimer=setTimeout(checkBattleUiIdle,BATTLE_UI_FADE_DELAY);
+}
+function updateBattleUiFade(event) {
+  if (!autoHideBattleUi||event.pointerType!=='mouse'||frame.inert||!boardBox||run.phase!=='battle') return;
+  if (event.type==='pointermove'&&event.clientY>=0&&event.clientY<innerHeight) {
+    const [x,y]=point(event,canvas,unit);
+    if (!trayModeAt(x)) {
+      if (y<=FIELD.y||y>=FIELD.y+FIELD.size) {
+        if (battleUiFieldTimer||frame.hasAttribute('data-battle-ui-fade')) restoreBattleUi();
+      } else if (!battleUiFieldTimer&&canFadeBattleUi()) {
+        battleUiFieldDeadline=performance.now()+BATTLE_UI_FADE_DELAY;
+        battleUiFieldTimer=setTimeout(fadeBattleUi,BATTLE_UI_FADE_DELAY,battleUiFieldDeadline);
+      }
+    }
+  }
+  if (battleUiIdleTimer) battleUiLastMove=performance.now();
+  else startBattleUiIdleWait();
+}
+document.addEventListener('pointermove',updateBattleUiFade,{capture:true,passive:true});
+document.documentElement.addEventListener('pointerleave',updateBattleUiFade);
+$('info').addEventListener('close',startBattleUiIdleWait);
+document.addEventListener('visibilitychange',()=>{
+  if (document.hidden) return;
+  if (battleUiFadeStart) {
+    syncBattleUiFadeProgress();
+    return;
+  }
+  // Background tabs can defer both timers and style updates.
+  const idleDeadline=battleUiIdleTimer ? battleUiLastMove+BATTLE_UI_FADE_DELAY : Infinity;
+  const deadline=Math.min(battleUiFieldDeadline,idleDeadline);
+  if (performance.now()>=deadline) fadeBattleUi(deadline);
+});
 
 frame.addEventListener('pointerdown',event=>{
   if (event.button!==0) return;
@@ -6188,6 +6279,7 @@ canvas.addEventListener('keydown',event=>{
 });
 
 function showInfo(title,content,buttons) {
+  cancelBattleUiFadeWaits();
   hideHoverTip();
   const target=$('info');
   target.dataset.topic=title;
@@ -6466,7 +6558,19 @@ $('settings').onclick=()=>{
     saveMetadata(HELD_PIECE_OUTLINE_KEY,showHeldPieceOutline);
   };
   row.append(checkbox,message('heldPieceOutline'));
-  showInfo('settings',[volumeRow,row],[['close']]);
+
+  const fadeRow=document.createElement('label');
+  fadeRow.className='settings-choice';
+  const fadeCheckbox=document.createElement('input');
+  fadeCheckbox.type='checkbox';
+  fadeCheckbox.checked=autoHideBattleUi;
+  fadeCheckbox.onchange=()=>{
+    autoHideBattleUi=fadeCheckbox.checked;
+    if (!autoHideBattleUi) restoreBattleUi();
+    saveMetadata(AUTO_HIDE_BATTLE_UI_KEY,autoHideBattleUi);
+  };
+  fadeRow.append(fadeCheckbox,message('autoHideBattleUi'));
+  showInfo('settings',[volumeRow,row,fadeRow],[['close']]);
 };
 $('potion-guide').onclick=()=>{
   const list=document.createElement('ul');
@@ -6489,6 +6593,7 @@ $('potion-guide').onclick=()=>{
   snapPotionIcons(list);
 };
 function showRun(next) {
+  restoreBattleUi();
   cancelAnimationFrame(frameAnimation);
   clearTimeout(giftTimer);
   clearCoverageNotice();
@@ -7297,12 +7402,13 @@ $('info-body').addEventListener('scroll',()=>{
 async function startGame() {
   saveDb=await openSaveDatabase().catch(()=>null);
   saveUnavailable=!saveDb;
-  let storedSlot,storedSeeds,storedOutline,storedMusic,storedVolume;
+  let storedSlot,storedSeeds,storedOutline,storedMusic,storedVolume,storedAutoHide;
   try {
-    if (saveDb) [storedSlot,storedSeeds,storedOutline,storedMusic,storedVolume]=await readSaveValues([
-      ACTIVE_SAVE_KEY,SEED_HISTORY_KEY,HELD_PIECE_OUTLINE_KEY,MUSIC_ENABLED_KEY,MUSIC_VOLUME_KEY]);
+    if (saveDb) [storedSlot,storedSeeds,storedOutline,storedMusic,storedVolume,storedAutoHide]=await readSaveValues([
+      ACTIVE_SAVE_KEY,SEED_HISTORY_KEY,HELD_PIECE_OUTLINE_KEY,MUSIC_ENABLED_KEY,MUSIC_VOLUME_KEY,AUTO_HIDE_BATTLE_UI_KEY]);
   } catch {saveUnavailable=true;saveDb=null;}
   showHeldPieceOutline=storedOutline!==false;
+  autoHideBattleUi=storedAutoHide!==false;
   if (Number.isFinite(storedVolume)) musicVolume=clamp(storedVolume,0,1);
   setMusicEnabled(storedMusic===true);
   const lastSlot=storedSlot??readSavedValue(ACTIVE_SAVE_KEY);
