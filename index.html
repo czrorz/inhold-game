@@ -5200,19 +5200,8 @@ function enemyArtwork(enemy,size,state,{round=state.round,known=true,held=false,
 }
 
 function drawPickup({x,y,collected}) {
-  const size=Math.round(unit*pixelRatio);
-  const pixel=1/pixelRatio;
-  const background=collected ? '#465c70' : '#a1cdf2';
-  ctx.fillStyle=background;
+  ctx.fillStyle=collected ? '#465c70' : '#94c6f0';
   square(ctx,x,y,unit,pixelRatio);
-  const side=size-2*Math.floor(size/4);
-  ctx.fillStyle=collected ? '#171f26' : '#303030';
-  drawMark(x,y,side*pixel);
-  const inside=side-2*Math.max(1,Math.round(size/12));
-  if (inside>0) {
-    ctx.fillStyle=background;
-    drawMark(x,y,inside*pixel);
-  }
 }
 
 const upcomingEnemyPreviewCache=new WeakMap();
