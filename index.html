@@ -272,7 +272,7 @@ button:focus-visible{text-decoration:underline;text-underline-offset:4px}
   width:var(--potion-right-width)
 }
 #equip-skills{left:var(--skills-left);gap:3px;max-width:calc((var(--game-width,100vw) - var(--settle-side) - 32px)/2);overflow-x:auto}
-.equip-icon,.equip-option{display:inline-grid;place-items:center;background:#e0e0e0;min-width:28px;min-height:28px;padding:3px 6px;border:1px solid #d3d3d0;font-size:13px;white-space:nowrap}
+.equip-icon,.equip-option{--equip-fill:#e0e0e0;display:inline-grid;place-items:center;background:var(--equip-fill);min-width:28px;min-height:28px;padding:3px 6px;font-size:13px;white-space:nowrap}
 .equip-icon{position:relative;padding:0;--equip-button:max(28px,calc(var(--equip-ink,16px) + 8px));flex:0 0 var(--equip-button);width:var(--equip-button);height:var(--equip-button)}
 .equip-icon img{width:var(--equip-ink,16px);height:var(--equip-ink,16px);image-rendering:pixelated}
 .potion-tray .equip-icon{--equip-button:var(--potion-size);min-width:0;min-height:0}
@@ -281,8 +281,8 @@ button:focus-visible{text-decoration:underline;text-underline-offset:4px}
 .potion-art canvas{position:absolute;display:block;image-rendering:pixelated}
 .equip-count{position:absolute;right:1px;bottom:1px;font-size:10px;line-height:.75;background:inherit;pointer-events:none}
 .equip-icon.equip-locked{opacity:.45}
-.equip-icon[aria-pressed=true],.equip-option[aria-pressed=true]{border-color:#404040;background:#c8c8c8}
-.equip-icon:hover:not(:disabled),.equip-option:hover:not(:disabled){border-color:#787878}
+:is(.equip-icon,.equip-option)[aria-pressed=true]{--equip-fill:#bcbcbc}
+:is(.equip-icon,.equip-option):is(:hover,:focus-visible):not(:disabled){background:color-mix(in srgb,var(--equip-fill),white 20%)}
 #equip-action{
   position:absolute;bottom:calc(100% + var(--potion-panel-gap));left:var(--potion-panel-left);
   width:var(--potion-panel-width);
@@ -294,8 +294,8 @@ button:focus-visible{text-decoration:underline;text-underline-offset:4px}
   --equip-option-height:26px;
   --equip-options-height:calc(2 * var(--equip-option-height) + var(--equip-gap));
   display:grid;grid-template-rows:20px 16px minmax(var(--equip-option-height),var(--equip-options-height)) 24px;gap:var(--equip-gap);
-  max-height:var(--potion-room);overflow:auto;padding:4px 7px;
-  background:#e0e0e0;border:1px solid #8b8b86
+  max-height:var(--potion-room);overflow:auto;padding:5px 8px;
+  background:#ececec
 }
 #equip-card[data-rows="0"]{grid-template-rows:20px 16px 24px}
 #equip-card[data-rows="0"] #equip-options{display:none}
@@ -303,7 +303,7 @@ button:focus-visible{text-decoration:underline;text-underline-offset:4px}
 #equip-card[data-scout]{grid-template-rows:20px 16px auto}
 #equip-heading{display:flex;align-items:center;justify-content:space-between;gap:8px}
 #equip-title{font-size:16px}
-#equip-help{width:20px;height:20px;padding:0;border:1px solid #d3d3d0;background:transparent;font-size:13px}
+#equip-help{width:20px;height:20px;padding:0;background:transparent;font-size:13px}
 #equip-description{
   display:none;position:absolute;z-index:1;top:27px;left:6px;right:6px;
   padding:7px 8px;color:#fff;background:#343434;font-size:13px;line-height:1.45;pointer-events:none
@@ -317,7 +317,7 @@ button:focus-visible{text-decoration:underline;text-underline-offset:4px}
 #equip-options[data-layout="three"]{grid-template-columns:repeat(3,minmax(0,1fr))}
 #equip-options:is([data-layout="four"],[data-layout="three"]) .equip-option{min-width:0;padding-inline:2px}
 #equip-options[data-layout="four"] .equip-option{font-size:12px}
-.equip-option.scout-shaded{background:#d2d2d2}
+.equip-option.scout-shaded{--equip-fill:#d2d2d2}
 .equip-arrow{width:17px;height:17px;image-rendering:pixelated;pointer-events:none}
 #equip-actions{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:3px}
 #equip-actions button{height:100%;padding:3px 7px}
@@ -3092,7 +3092,7 @@ const POTION_DRAWINGS={
   intersection:overlapPotionDrawing('#a4a4a4','#343434'),
   xor:overlapPotionDrawing('#ff0000'),
   scout:[
-    [2,5,18,2],[2,15,18,2],[2,7,2,8],[18,7,2,8],
+    [2,5,18,12,'#a4a4a4'],
     [8,8,6,6,'#e40000']
   ],
   turn:[
@@ -7450,3 +7450,8 @@ startGame();
 </script>
 </body>
 </html>
+
+<!--
+    Created in collaboration with AI.
+    刘劲 (Jing Liu), 2026
+-->
