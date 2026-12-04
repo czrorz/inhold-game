@@ -842,21 +842,59 @@ button:focus-visible{text-decoration:underline;text-underline-offset:4px}
       return gain * 10 ** ((2 * Math.random() - 1) * variationDb / 20);
     }
 
+    function triangleWave(phase) {
+      return 1 - 4 * Math.abs(phase % 1 - 0.5);
+    }
+
     function softTriangle(phase) {
-      const triangle = 1 - 4 * Math.abs(phase % 1 - 0.5);
+      const triangle = triangleWave(phase);
       return triangle * (1.5 - 0.5 * triangle * triangle);
     }
 
-    const components = Array.from({ length: TABLE_SIZE }, (_, i) => {
-      const phase = i / TABLE_SIZE;
-      const triangle = softTriangle(phase);
-      return [
-        0.30 * Math.tanh(1.9 * triangle) + 0.70 * triangle,
-        softTriangle(2 * phase + 0.19),
-        softTriangle(3 * phase + 0.28),
-        softTriangle(4 * phase + 0.41),
-      ];
+    function skewedTriangleWave(phase) {
+      const position = phase % 1;
+      const peak = 0.4;
+      const height = position < peak ? position / peak : (1 - position) / (1 - peak);
+      return 2 * height - 1;
+    }
+
+    function createChordComponents(wave) {
+      return Array.from({ length: TABLE_SIZE }, (_, i) => {
+        const phase = i / TABLE_SIZE;
+        const base = wave(phase);
+        return [
+          0.30 * Math.tanh(1.9 * base) + 0.70 * base,
+          wave(2 * phase + 0.19),
+          wave(3 * phase + 0.28),
+          wave(4 * phase + 0.41),
+        ];
+      });
+    }
+
+    const bassComponents = createChordComponents(skewedTriangleWave);
+    const softComponents = createChordComponents(softTriangle);
+    const fundamentalBasis = Array.from({ length: TABLE_SIZE }, (_, i) => {
+      const phase = 2 * Math.PI * i / TABLE_SIZE;
+      return [Math.cos(phase), Math.sin(phase)];
     });
+
+    function attenuateBassFundamental(table) {
+      let cosine = 0;
+      let sine = 0;
+      for (let i = 0; i < TABLE_SIZE; i++) {
+        const [cos, sin] = fundamentalBasis[i];
+        cosine += table[i] * cos;
+        sine += table[i] * sin;
+      }
+      const removalGain = (1 - 10 ** (-3 / 20)) * 2 / TABLE_SIZE;
+      cosine *= removalGain;
+      sine *= removalGain;
+      for (let i = 0; i < TABLE_SIZE; i++) {
+        const [cos, sin] = fundamentalBasis[i];
+        table[i] -= cosine * cos + sine * sin;
+      }
+    }
+
     const fade = Float32Array.from({ length: FRAMES }, (_, i) =>
       0.5 * (1 - Math.cos(Math.PI * i / (FRAMES - 1))));
 
@@ -899,6 +937,7 @@ button:focus-visible{text-decoration:underline;text-underline-offset:4px}
           const movement = 1 + 0.38 * softTriangle(time / period + phase);
           return weight * harmonicGains[i] * movement / Math.sqrt(bands.get(note + OFFSETS[i]));
         });
+        const components = slot === 0 ? bassComponents : softComponents;
         const table = waveforms[slot];
         let power = 0;
         for (let i = 0; i < TABLE_SIZE; i++) {
@@ -910,7 +949,9 @@ button:focus-visible{text-decoration:underline;text-underline-offset:4px}
         const pitchClass = note % 12;
         const colorNote = slot > 0 && (pitchClass === 0 || pitchClass === 6); // C and F-sharp above the bass.
         const voiceGain = colorNote ? colorGain : accentNotes.includes(note) ? accentGain : 1;
+        // Normalize using the power measured before the bass fundamental cut.
         const gain = level * 0.74 * voiceGain / Math.sqrt(power / TABLE_SIZE);
+        if (slot === 0) attenuateBassFundamental(table);
         for (let i = 0; i < TABLE_SIZE; i++) table[i] *= gain;
         table[TABLE_SIZE] = table[0];
         tables.set(note, table);
@@ -958,7 +999,7 @@ button:focus-visible{text-decoration:underline;text-underline-offset:4px}
           for (let i = 0; i < change.length; i++) change[i] = currentTable[i] - previousTable[i];
         }
         const voiceVolume = {47: 0.041, 48: 0.046, 50: 0.050}[note] ?? 0.060;
-        const volume = (isBass ? 0.072 : voiceVolume) * CHORD_GAIN;
+        const volume = (isBass ? 0.051 : voiceVolume) * CHORD_GAIN;
         const pan = note <= 50 ? 0 : (note % 5 - 2) * 0.19;
         const angle = (pan + 1) * Math.PI / 4;
         const gainL = volume * Math.cos(angle);
