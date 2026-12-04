@@ -414,14 +414,16 @@ button:focus-visible{text-decoration:underline;text-underline-offset:4px}
     const FRAMES = Math.round(8 * STEP * RATE);
     const TABLE_SIZE = 2048;
     const CHORD_GAIN = 10 ** (-1.5 / 20);
+    const LOW_CHORD_FUNDAMENTAL_GAIN = 0.5;
+    const UPPER_CHORD_FUNDAMENTAL_GAIN = 10 ** (-3 / 20);
+    const MIN_CHORD_DETUNE_NOTE = 64; // E4
     const PLUCK_POSITION_OFFSET = 0.012;
-    const PLUCK_CACHE_BYTES = 2 * 1024 * 1024;
+    const PLUCK_CACHE_BYTES = 4 * 1024 * 1024;
     const PLUCK_RELEASE_FRAMES = Math.round(0.024 * RATE);
+    const PLUCK_DYNAMICS = [-2, -1, -1, 0, 0, 0, 0, 1, 1, 2].map(db => 10 ** (db / 20));
     const SLOW_NOISE_COEFFICIENT = 0.026;
-    const BRIGHT_NOISE_COEFFICIENT = 0.25;
     const NOISE_REFERENCE_POWER = noiseBandPower(0.16);
     const PINK_NOISE_GAIN = Math.sqrt(NOISE_REFERENCE_POWER / pinkNoisePower());
-    const BRIGHT_NOISE_GAIN = Math.sqrt(NOISE_REFERENCE_POWER / noiseBandPower(BRIGHT_NOISE_COEFFICIENT));
     const REST_FADE_BARS = 8;
     const LEFT_FADE_DELAY = 2;
     const DRUM_FADE_DELAY = 4;
@@ -606,10 +608,7 @@ button:focus-visible{text-decoration:underline;text-underline-offset:4px}
         const chord = CHORDS[index];
         const accentNotes = CHORD_ACCENT_NOTES[index];
         const chordGains = harmonicGains;
-        const voiceLevels = new Map(chord.map((note, slot) => {
-          const [min, max] = slot === 0 ? [0.75, 1.15] : [0.40, 1.40];
-          return [note, min + (max - min) * Math.random()];
-        }));
+        const voiceLevels = new Map(chord.map(note => [note, 0.4 + Math.random()]));
         const ending = voicingRng.choice([
           'plain', 'plain', 'plain', 'thin', 'octave', 'octave', 'anticipation', 'anticipation',
         ]);
@@ -754,32 +753,6 @@ button:focus-visible{text-decoration:underline;text-underline-offset:4px}
       }
     }
 
-    function* pluckDynamics(rng) {
-      let from = 1;
-      while (true) {
-        const steps = 8 * rng.integer(4, 8);
-        const target = rng.uniform(0.85, 1.15);
-        for (let step = 0; step < steps; step++) {
-          const progress = step / steps;
-          const blend = progress * progress * (3 - 2 * progress);
-          yield from + (target - from) * blend;
-        }
-        from = target;
-      }
-    }
-
-    function* pluckPhrases() {
-      while (true) {
-        const strokes = 3 + Math.floor(Math.random() * 3);
-        const liftDb = 0.35 + 0.25 * Math.random();
-        const releaseDb = 0.35 + 0.25 * Math.random();
-        for (let stroke = 0; stroke < strokes - 1; stroke++) {
-          yield 10 ** (liftDb * stroke / ((strokes - 2) * 20));
-        }
-        yield 10 ** (-releaseDb / 20);
-      }
-    }
-
     function* pluckRegisterSwaps(rng) {
       while (true) {
         const regularBars = rng.integer(8, 14);
@@ -851,47 +824,54 @@ button:focus-visible{text-decoration:underline;text-underline-offset:4px}
       return triangle * (1.5 - 0.5 * triangle * triangle);
     }
 
-    function skewedTriangleWave(phase) {
-      const position = phase % 1;
-      const peak = 0.4;
-      const height = position < peak ? position / peak : (1 - position) / (1 - peak);
-      return 2 * height - 1;
-    }
-
-    function createChordComponents(wave) {
-      return Array.from({ length: TABLE_SIZE }, (_, i) => {
-        const phase = i / TABLE_SIZE;
-        const base = wave(phase);
-        return [
-          0.30 * Math.tanh(1.9 * base) + 0.70 * base,
-          wave(2 * phase + 0.19),
-          wave(3 * phase + 0.28),
-          wave(4 * phase + 0.41),
-        ];
-      });
-    }
-
-    const bassComponents = createChordComponents(skewedTriangleWave);
-    const softComponents = createChordComponents(softTriangle);
     const fundamentalBasis = Array.from({ length: TABLE_SIZE }, (_, i) => {
       const phase = 2 * Math.PI * i / TABLE_SIZE;
       return [Math.cos(phase), Math.sin(phase)];
     });
 
-    function attenuateBassFundamental(table) {
+    function createChordComponents(wave, baseWave = wave) {
+      const samples = Array.from({ length: TABLE_SIZE }, (_, i) => {
+        const phase = i / TABLE_SIZE;
+        return [
+          baseWave(phase),
+          wave(2 * phase + 0.19),
+          wave(3 * phase + 0.28),
+          wave(4 * phase + 0.41),
+        ];
+      });
+      const fundamental = samples[0].map((_, component) => {
+        let cosine = 0;
+        let sine = 0;
+        for (let i = 0; i < TABLE_SIZE; i++) {
+          const [cos, sin] = fundamentalBasis[i];
+          cosine += samples[i][component] * cos;
+          sine += samples[i][component] * sin;
+        }
+        return [2 * cosine / TABLE_SIZE, 2 * sine / TABLE_SIZE];
+      });
+      return { samples, fundamental };
+    }
+
+    const bassComponents = createChordComponents(triangleWave);
+    const softComponents = createChordComponents(softTriangle, phase => {
+      const base = softTriangle(phase);
+      return 0.30 * Math.tanh(1.9 * base) + 0.70 * base;
+    });
+
+    function normalizeChordTable(table, gain, fundamental, harmonicWeights, fundamentalGain) {
       let cosine = 0;
       let sine = 0;
-      for (let i = 0; i < TABLE_SIZE; i++) {
-        const [cos, sin] = fundamentalBasis[i];
-        cosine += table[i] * cos;
-        sine += table[i] * sin;
+      for (const [component, weight] of harmonicWeights.entries()) {
+        const [cos, sin] = fundamental[component];
+        cosine += weight * cos;
+        sine += weight * sin;
       }
-      const removalGain = (1 - 10 ** (-3 / 20)) * 2 / TABLE_SIZE;
+      const removalGain = 1 - fundamentalGain;
       cosine *= removalGain;
       sine *= removalGain;
       for (let i = 0; i < TABLE_SIZE; i++) {
         const [cos, sin] = fundamentalBasis[i];
-        table[i] -= cosine * cos + sine * sin;
+        table[i] = (table[i] - (cosine * cos + sine * sin)) * gain;
       }
     }
 
@@ -931,17 +911,19 @@ button:focus-visible{text-decoration:underline;text-underline-offset:4px}
       tables.clear();
       for (const [slot, note] of chord.entries()) {
         const level = voiceLevels.get(note) * swell;
-        const weights = note <= 50 ? [0.46, 0.52, 0.36, 0.28] : [0.56, 0.42, 0.30, 0.19];
-        const [first, second, third, fourth] = weights.map((weight, i) => {
+        const isLowVoice = note <= 50;
+        const weights = isLowVoice ? [0.46, 0.52, 0.36, 0.28] : [0.56, 0.42, 0.30, 0.19];
+        const harmonicWeights = weights.map((weight, i) => {
           const [period, phase] = motion.get(note)[i];
           const movement = 1 + 0.38 * softTriangle(time / period + phase);
           return weight * harmonicGains[i] * movement / Math.sqrt(bands.get(note + OFFSETS[i]));
         });
-        const components = slot === 0 ? bassComponents : softComponents;
+        const [first, second, third, fourth] = harmonicWeights;
+        const { samples, fundamental } = slot === 0 ? bassComponents : softComponents;
         const table = waveforms[slot];
         let power = 0;
         for (let i = 0; i < TABLE_SIZE; i++) {
-          const [a, b, c, d] = components[i];
+          const [a, b, c, d] = samples[i];
           const sample = first * a + second * b + third * c + fourth * d;
           table[i] = sample;
           power += sample * sample;
@@ -949,10 +931,10 @@ button:focus-visible{text-decoration:underline;text-underline-offset:4px}
         const pitchClass = note % 12;
         const colorNote = slot > 0 && (pitchClass === 0 || pitchClass === 6); // C and F-sharp above the bass.
         const voiceGain = colorNote ? colorGain : accentNotes.includes(note) ? accentGain : 1;
-        // Normalize using the power measured before the bass fundamental cut.
+        // Normalize using the power measured before the fundamental cut.
         const gain = level * 0.74 * voiceGain / Math.sqrt(power / TABLE_SIZE);
-        if (slot === 0) attenuateBassFundamental(table);
-        for (let i = 0; i < TABLE_SIZE; i++) table[i] *= gain;
+        const fundamentalGain = isLowVoice ? LOW_CHORD_FUNDAMENTAL_GAIN : UPPER_CHORD_FUNDAMENTAL_GAIN;
+        normalizeChordTable(table, gain, fundamental, harmonicWeights, fundamentalGain);
         table[TABLE_SIZE] = table[0];
         tables.set(note, table);
       }
@@ -965,12 +947,21 @@ button:focus-visible{text-decoration:underline;text-underline-offset:4px}
       return before + (table[index + 1] - before) * (phase - index);
     }
 
+    function sampleBlendedTable(table, change, phase, blend) {
+      const index = phase | 0;
+      const fraction = phase - index;
+      const before = table[index] + blend * change[index];
+      const after = table[index + 1] + blend * change[index + 1];
+      return before + (after - before) * fraction;
+    }
+
     function wrapChordPhase(phase) {
       if (phase < 0) return phase + TABLE_SIZE;
       return phase >= TABLE_SIZE ? phase - TABLE_SIZE : phase;
     }
 
     function mixChord(left, right, tables, previous, bar, change, vibrato, thinningNote) {
+      // Fill the odd output frames. The mixer interpolates the even frames.
       const notes = [...new Set([...tables.keys(), ...previous.keys()])].sort((a, b) => a - b);
       const firstFrame = bar * FRAMES;
       const bass = tables.keys().next().value;
@@ -998,22 +989,42 @@ button:focus-visible{text-decoration:underline;text-underline-offset:4px}
         if (blendsTables) {
           for (let i = 0; i < change.length; i++) change[i] = currentTable[i] - previousTable[i];
         }
-        const voiceVolume = {47: 0.041, 48: 0.046, 50: 0.050}[note] ?? 0.060;
-        const volume = (isBass ? 0.051 : voiceVolume) * CHORD_GAIN;
-        const pan = note <= 50 ? 0 : (note % 5 - 2) * 0.19;
+        const isLowVoice = note <= 50;
+        const volume = (isLowVoice ? 0.04 : 0.06) * CHORD_GAIN;
+        const pan = isLowVoice ? 0 : (note % 5 - 2) * 0.19;
         const angle = (pan + 1) * Math.PI / 4;
         const gainL = volume * Math.cos(angle);
         const gainR = volume * Math.sin(angle);
         const delta = TABLE_SIZE / RATE * 440 * 2 ** ((note - 69) / 12);
-        const deltaL = delta * 1.002;
-        const deltaR = delta * 0.998;
+        const phaseStep = 2 * delta;
+        firstSample |= 1;
         const voiceStart = firstFrame + firstSample;
         let phase = (voiceStart * delta + note * 71) % TABLE_SIZE;
+        if (note < MIN_CHORD_DETUNE_NOTE) {
+          const centered = pan === 0;
+          for (let i = firstSample; i < lastSample; i += 2) {
+            const blend = transition[i];
+            const body = blendsTables
+              ? sampleBlendedTable(waveform, change, phase, blend)
+              : sampleTable(waveform, phase) * (previousTable ? 1 - blend : blend);
+            const leftSample = gainL * body;
+            left[i] += leftSample;
+            right[i] += centered ? leftSample : gainR * body;
+            phase += phaseStep;
+            if (phase >= TABLE_SIZE) phase -= TABLE_SIZE;
+          }
+          continue;
+        }
+
+        const deltaL = delta * 1.002;
+        const deltaR = delta * 0.998;
+        const phaseStepL = 2 * deltaL;
+        const phaseStepR = 2 * deltaR;
         let phaseL = (voiceStart * deltaL + note * 97) % TABLE_SIZE;
         let phaseR = (voiceStart * deltaR + note * 53) % TABLE_SIZE;
         const bendsNote = vibrato?.note === note &&
           vibrato.start < firstFrame + lastSample && vibrato.end > voiceStart;
-        for (let i = firstSample; i < lastSample; i++) {
+        for (let i = firstSample; i < lastSample; i += 2) {
           const blend = transition[i];
           let bodyPhase = phase, widePhaseL = phaseL, widePhaseR = phaseR;
           if (bendsNote) {
@@ -1029,24 +1040,22 @@ button:focus-visible{text-decoration:underline;text-underline-offset:4px}
               widePhaseR = wrapChordPhase(phaseR + deltaR * shift);
             }
           }
-          let body = sampleTable(waveform, bodyPhase);
-          let wideL = sampleTable(waveform, widePhaseL);
-          let wideR = sampleTable(waveform, widePhaseR);
+          let body, wideL, wideR;
           if (blendsTables) {
-            body += blend * sampleTable(change, bodyPhase);
-            wideL += blend * sampleTable(change, widePhaseL);
-            wideR += blend * sampleTable(change, widePhaseR);
+            body = sampleBlendedTable(waveform, change, bodyPhase, blend);
+            wideL = sampleBlendedTable(waveform, change, widePhaseL, blend);
+            wideR = sampleBlendedTable(waveform, change, widePhaseR, blend);
           } else {
             const level = previousTable ? 1 - blend : blend;
-            body *= level;
-            wideL *= level;
-            wideR *= level;
+            body = sampleTable(waveform, bodyPhase) * level;
+            wideL = sampleTable(waveform, widePhaseL) * level;
+            wideR = sampleTable(waveform, widePhaseR) * level;
           }
           left[i] += gainL * (body + 0.14 * wideL);
           right[i] += gainR * (body + 0.14 * wideR);
-          phase += delta;
-          phaseL += deltaL;
-          phaseR += deltaR;
+          phase += phaseStep;
+          phaseL += phaseStepL;
+          phaseR += phaseStepR;
           if (phase >= TABLE_SIZE) phase -= TABLE_SIZE;
           if (phaseL >= TABLE_SIZE) phaseL -= TABLE_SIZE;
           if (phaseR >= TABLE_SIZE) phaseR -= TABLE_SIZE;
@@ -1103,7 +1112,7 @@ button:focus-visible{text-decoration:underline;text-underline-offset:4px}
         previous = sample;
         previousFilter = filtered;
         const time = i / RATE;
-        const envelope = Math.min(1, time / 0.008, (duration - time) / 0.04);
+        const envelope = Math.min(1, time / 0.014, (duration - time) / 0.04);
         samples[i] = envelope * (sample - displaced);
         power += samples[i] * samples[i];
       }
@@ -1166,42 +1175,55 @@ button:focus-visible{text-decoration:underline;text-underline-offset:4px}
       return fast / (2 - fast) + slow / (2 - slow) - 2 * fast * slow / (fast + slow - fast * slow);
     }
 
+    function halfRateCoefficient(coefficient) {
+      // Preserve the filter time constant at half the sample rate.
+      return coefficient * (2 - coefficient);
+    }
+
     function createPinkNoiseFilter() {
-      let sub = 0, low = 0, middle = 0, high = 0;
-      return sample => {
-        sub += 0.038 * (sample - sub);
+      const slowCoefficient = halfRateCoefficient(SLOW_NOISE_COEFFICIENT);
+      const subCoefficient = halfRateCoefficient(0.038);
+      const lowCoefficient = halfRateCoefficient(0.0125);
+      const middleCoefficient = halfRateCoefficient(0.05);
+      const highCoefficient = halfRateCoefficient(0.2);
+      let slow = 0, sub = 0, low = 0, middle = 0, high = 0;
+      return input => {
+        slow += slowCoefficient * (input - slow);
+        const sample = input - slow;
+        sub += subCoefficient * (sample - sub);
         const filtered = sample - sub;
         // Weighted low-pass bands approximate a pink spectrum.
-        low += 0.0125 * (filtered - low);
-        middle += 0.05 * (filtered - middle);
-        high += 0.2 * (filtered - high);
+        low += lowCoefficient * (filtered - low);
+        middle += middleCoefficient * (filtered - middle);
+        high += highCoefficient * (filtered - high);
         return low + 0.5 * middle + 0.25 * high;
       };
     }
 
     function pinkNoisePower() {
-      // Squared impulse-response energy gives the gain for steady white-noise input.
+      // Average impulse-response power across generated samples and interpolated midpoints.
       const pink = createPinkNoiseFilter();
-      let slow = 0, power = 0;
+      let previous = 0, power = 0;
       for (let i = 0; i < 2048; i++) {
-        const impulse = i === 0 ? 1 : 0;
-        slow += SLOW_NOISE_COEFFICIENT * (impulse - slow);
-        const sample = pink(impulse - slow);
-        power += sample * sample;
+        const sample = pink(i === 0 ? 1 : 0);
+        const midpoint = 0.5 * (previous + sample);
+        power += sample * sample + midpoint * midpoint;
+        previous = sample;
       }
-      return power;
+      return 0.5 * power;
     }
 
-    function* noiseColors() {
-      let color = Math.random();
-      while (true) {
-        const holdBars = 9 + Math.floor(Math.random() * 4);
-        for (let bar = 0; bar < holdBars; bar++) yield color;
-        const next = (color < 0.5 ? 0.75 : 0) + 0.25 * Math.random();
-        const fadeBars = 5 + Math.floor(Math.random() * 3);
-        for (let bar = 1; bar <= fadeBars; bar++) yield color + (next - color) * bar / fadeBars;
-        color = next;
+    function createPinkNoiseLoop(rng) {
+      const sampleRate = RATE / 2;
+      const pink = createPinkNoiseFilter();
+      const nextSample = () => pink((rng.uint32() >>> 16) / 32768 - 1);
+      const loop = Float32Array.from({ length: 8 * sampleRate }, nextSample);
+      const crossfadeFrames = Math.round(0.05 * sampleRate);
+      for (let i = 0; i < crossfadeFrames; i++) {
+        const angle = (Math.PI / 2) * i / (crossfadeFrames - 1);
+        loop[i] = nextSample() * Math.cos(angle) + loop[i] * Math.sin(angle);
       }
+      return loop;
     }
 
     function* mixGains() {
@@ -1228,8 +1250,7 @@ button:focus-visible{text-decoration:underline;text-underline-offset:4px}
     }) {
       const rng = new PythonRandom(seedWords(seed));
       const toneRng = new PythonRandom(toneKey);
-      const noiseRng = new PythonRandom(noiseKey);
-      const noiseColorPlan = noiseColors();
+      const noiseLoop = createPinkNoiseLoop(new PythonRandom(noiseKey));
       const mixGainPlan = mixGains();
       const dynamicsRng = new PythonRandom(dynamicsKey);
       const opening = Math.floor(Math.random() * CHORDS.length);
@@ -1251,10 +1272,6 @@ button:focus-visible{text-decoration:underline;text-underline-offset:4px}
       const rightShifts = pluckCycleShifts(rng, 5, 9);
       const replies = replyPlan(rng);
       const replyDensities = replyDensity(new PythonRandom(replyDensityKey));
-      const leftDynamics = pluckDynamics(dynamicsRng);
-      const rightDynamics = pluckDynamics(dynamicsRng);
-      const leftPhrases = pluckPhrases();
-      const rightPhrases = pluckPhrases();
       const registerSwaps = pluckRegisterSwaps(new PythonRandom(pluckRegisterKey));
       const motion = new Map(PITCHES.map(note => {
         // Preserve the seeded harmonic cycles after removing the old voice-level cycle.
@@ -1301,8 +1318,7 @@ button:focus-visible{text-decoration:underline;text-underline-offset:4px}
       }));
       const change = new Float64Array(TABLE_SIZE + 1);
       let mixGain = 1;
-      let previousNoise = 0;
-      let previousNoiseColor;
+      let previousNoiseLevel = 0;
       let bar = 0;
       let chordsUntilVibrato = 3 + Math.floor(Math.random() * 4);
       let vibrato;
@@ -1325,8 +1341,8 @@ button:focus-visible{text-decoration:underline;text-underline-offset:4px}
       let leftEntry = newPluckEntry();
       let rightEntry = newPluckEntry();
       let replyCredit = 0.5;
-      const pinkL = createPinkNoiseFilter(), pinkR = createPinkNoiseFilter();
-      let slowL = 0, brightL = 0, slowR = 0, brightR = 0;
+      let noiseIndex = 0, previousNoiseSample = noiseLoop.at(-1);
+      let previousChordL = 0, previousChordR = 0;
 
       return function nextBar(left, right) {
         const { chord, voicing, accentNotes, voiceLevels, thinningNote, harmonicGains, startsChord, leftPitchChance, rightPitchChance } = harmony.next().value;
@@ -1362,27 +1378,25 @@ button:focus-visible{text-decoration:underline;text-underline-offset:4px}
         const tables = chordTables(voicing, voicedAccents, voiceLevels, colorAmount, time, motion, harmonicGains, tableBanks[bar % 2]);
         mixChord(left, right, tables, tableBanks[(bar + 1) % 2].tables, bar, change, vibrato, thinningNote);
 
-        const noiseLevel = 0.05 + 0.003 * softTriangle(time / 14 + 0.37);
-        const noiseColor = noiseColorPlan.next().value;
-        previousNoiseColor ??= noiseColor;
-        const noiseColorStep = (noiseColor - previousNoiseColor) / FRAMES;
-        for (let i = 0; i < FRAMES; i++) {
-          const noise = noiseRng.uint32();
-          const noiseL = (noise >>> 16) / 32768 - 1;
-          const noiseR = (noise & 0xffff) / 32768 - 1;
-          slowL += SLOW_NOISE_COEFFICIENT * (noiseL - slowL);
-          brightL += BRIGHT_NOISE_COEFFICIENT * (noiseL - brightL);
-          slowR += SLOW_NOISE_COEFFICIENT * (noiseR - slowR);
-          brightR += BRIGHT_NOISE_COEFFICIENT * (noiseR - brightR);
-          const blend = previousNoiseColor + noiseColorStep * i;
-          const pinkGain = PINK_NOISE_GAIN * (1 - blend);
-          const brightGain = BRIGHT_NOISE_GAIN * blend;
-          const level = previousNoise + (noiseLevel - previousNoise) * fade[i];
-          left[i] += (pinkL(noiseL - slowL) * pinkGain + (brightL - slowL) * brightGain) * level;
-          right[i] += (pinkR(noiseR - slowR) * pinkGain + (brightR - slowR) * brightGain) * level;
+        const noiseLevel = 0.02 + 0.005 * softTriangle(time / 14 + 0.37);
+        const noiseGain = PINK_NOISE_GAIN * previousNoiseLevel;
+        const noiseGainDelta = PINK_NOISE_GAIN * (noiseLevel - previousNoiseLevel);
+        for (let i = 0; i < FRAMES; i += 2) {
+          const chordL = left[i + 1], chordR = right[i + 1];
+          const noise = noiseLoop[noiseIndex++];
+          if (noiseIndex === noiseLoop.length) noiseIndex = 0;
+          const midpoint = 0.5 * (previousNoiseSample + noise);
+          const evenNoise = midpoint * (noiseGain + noiseGainDelta * fade[i]);
+          const oddNoise = noise * (noiseGain + noiseGainDelta * fade[i + 1]);
+          left[i] = 0.5 * (previousChordL + chordL) + evenNoise;
+          right[i] = 0.5 * (previousChordR + chordR) + evenNoise;
+          left[i + 1] = chordL + oddNoise;
+          right[i + 1] = chordR + oddNoise;
+          previousChordL = chordL;
+          previousChordR = chordR;
+          previousNoiseSample = noise;
         }
-        previousNoise = noiseLevel;
-        previousNoiseColor = noiseColor;
+        previousNoiseLevel = noiseLevel;
 
         const leftEntered = bar >= firstLeftBar;
         const drumsEntered = bar >= firstDrumBar;
@@ -1439,16 +1453,16 @@ button:focus-visible{text-decoration:underline;text-underline-offset:4px}
           if (canReplyLeft || canReplyRight) replyCredit += density;
           const playReply = replyCredit >= 1;
           if (playReply) replyCredit -= 1;
-          const leftStrength = leftDynamics.next().value * leftLevel * leftEntrance * (leftStroke || 1);
-          const rightStrength = rightDynamics.next().value * rightLevel * rightEntrance * (rightStroke || 1);
-          for (const [accent, reply, notes, pan, strength, pickOffset, phrase, pitchChance] of [
-            [leftAccent, canReplyLeft && playReply, leftNotes, -0.35, leftStrength, PLUCK_POSITION_OFFSET, leftPhrases, leftPitchChance],
-            [rightAccent, canReplyRight && playReply, rightNotes, 0.35, rightStrength, -PLUCK_POSITION_OFFSET, rightPhrases, rightPitchChance],
+          const leftStrength = leftLevel * leftEntrance * (leftStroke || 1);
+          const rightStrength = rightLevel * rightEntrance * (rightStroke || 1);
+          for (const [accent, reply, notes, pan, strength, pickOffset, pitchChance] of [
+            [leftAccent, canReplyLeft && playReply, leftNotes, -0.35, leftStrength, PLUCK_POSITION_OFFSET, leftPitchChance],
+            [rightAccent, canReplyRight && playReply, rightNotes, 0.35, rightStrength, -PLUCK_POSITION_OFFSET, rightPitchChance],
           ]) {
             if ((!accent && !reply) || !strength) continue;
             const raisedSecond = pitchChance > 0 && Math.random() < pitchChance;
             pluckCounts[step]++;
-            pluckEvents.push({ step, accent, notes, raisedSecond, pan, pickOffset, strength: strength * phrase.next().value });
+            pluckEvents.push({ step, accent, notes, raisedSecond, pan, pickOffset, strength });
           }
           const kickLevel = step === 0 && kickReturned ? 1 : drumLevel;
           if (kickLevel && (step === 0 || (step === secondKickStep && !drumFill?.omitSecondKick))) {
@@ -1486,8 +1500,8 @@ button:focus-visible{text-decoration:underline;text-underline-offset:4px}
 
         for (const { step, accent, notes, raisedSecond, pan, pickOffset, strength } of pluckEvents) {
           const stroke = Math.random();
-          const strokeGain = 10 ** ((stroke - 0.5) / 20);
-          const gain = (accent ? 0.093 : 0.048) * strength * strokeGain;
+          const dynamics = dynamicsRng.choice(PLUCK_DYNAMICS);
+          const gain = (accent ? 0.093 : 0.048) * strength * dynamics;
           const secondGain = 0.75 + 0.15 * Math.random();
           const spacing = 0.65 * (1 - stroke) + 0.35 * Math.random();
           const secondDelay = 0.006 + 0.007 * spacing;
