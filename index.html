@@ -413,14 +413,17 @@ button:focus-visible{text-decoration:underline;text-underline-offset:4px}
     const STEP = 60 / 128 / 2;
     const FRAMES = Math.round(8 * STEP * RATE);
     const TABLE_SIZE = 2048;
-    const CHORD_GAIN = 10 ** (-1.5 / 20);
+    const CHORD_GAIN = 1;
     const LOW_CHORD_FUNDAMENTAL_GAIN = 0.5;
     const UPPER_CHORD_FUNDAMENTAL_GAIN = 10 ** (-3 / 20);
     const MIN_CHORD_DETUNE_NOTE = 64; // E4
     const PLUCK_POSITION_OFFSET = 0.012;
     const PLUCK_CACHE_BYTES = 4 * 1024 * 1024;
     const PLUCK_RELEASE_FRAMES = Math.round(0.024 * RATE);
+    const PLUCK_GAIN = 10 ** (-1.5 / 20);
     const PLUCK_DYNAMICS = [-2, -1, -1, 0, 0, 0, 0, 1, 1, 2].map(db => 10 ** (db / 20));
+    const DRUM_GAIN = 0.9;
+    const HAT_GAIN = 0.9;
     const SLOW_NOISE_COEFFICIENT = 0.026;
     const NOISE_REFERENCE_POWER = noiseBandPower(0.16);
     const PINK_NOISE_GAIN = Math.sqrt(NOISE_REFERENCE_POWER / pinkNoisePower());
@@ -1130,7 +1133,7 @@ button:focus-visible{text-decoration:underline;text-underline-offset:4px}
           if (rng.random() >= 0.04) continue;
           const note = chord[rng.integer(chord.length - 3, chord.length - 1)];
           const sound = getPluckSample(note, rng.integer(0, 4), true, -PLUCK_POSITION_OFFSET);
-          const gain = rng.uniform(0.060, 0.090);
+          const gain = PLUCK_GAIN * rng.uniform(0.060, 0.090);
           mixSound(left, right, sound, step, gain, pan);
         }
       };
@@ -1286,7 +1289,7 @@ button:focus-visible{text-decoration:underline;text-underline-offset:4px}
       const fillVoices = {
         kick: { sample: kick, gain: 0.075, pan: 0, variationDb: 0 },
         snare: { sample: snare, gain: 0.06, pan: -0.06, variationDb: 0.6 },
-        hat: { sample: hat, gain: 0.015, pan: 0.16, variationDb: 1.2 },
+        hat: { sample: hat, gain: 0.015 * HAT_GAIN, pan: 0.16, variationDb: 1.2 },
       };
       const drums = drumPattern(new PythonRandom(kickPatternKey), new PythonRandom(hatPickupKey));
       const fills = drumFills(new PythonRandom(drumFillKey));
@@ -1440,7 +1443,9 @@ button:focus-visible{text-decoration:underline;text-underline-offset:4px}
           const leftLevel = leaving ? restFadeOut(breakPosition - LEFT_FADE_DELAY) : plucksResting ? 0 : 1;
           const rightLevel = leaving ? restFadeOut(breakPosition) :
             breakBar >= PLUCK_REST_START_BAR && !bandReturning ? 0 : 1;
-          const drumLevel = drumsEntered ? (leaving ? restFadeOut(breakPosition - DRUM_FADE_DELAY) : bandLevel) : 0;
+          const drumLevel = drumsEntered
+            ? DRUM_GAIN * (leaving ? restFadeOut(breakPosition - DRUM_FADE_DELAY) : bandLevel)
+            : 0;
           const absoluteStep = bar * 8 + step;
           const leftEntrance = leftEntered && leftLevel ? pluckEntryLevel(leftEntry, leftStroke, absoluteStep) : 0;
           const rightEntrance = rightEntered && rightLevel ? pluckEntryLevel(rightEntry, rightStroke, absoluteStep) : 0;
@@ -1464,7 +1469,7 @@ button:focus-visible{text-decoration:underline;text-underline-offset:4px}
             pluckCounts[step]++;
             pluckEvents.push({ step, accent, notes, raisedSecond, pan, pickOffset, strength });
           }
-          const kickLevel = step === 0 && kickReturned ? 1 : drumLevel;
+          const kickLevel = step === 0 && kickReturned ? DRUM_GAIN : drumLevel;
           if (kickLevel && (step === 0 || (step === secondKickStep && !drumFill?.omitSecondKick))) {
             mixSound(left, right, kick, step, 0.19 * kickLevel);
           }
@@ -1476,7 +1481,7 @@ button:focus-visible{text-decoration:underline;text-underline-offset:4px}
               mixSound(left, right, snare, step, snareGain, -0.06, snareDelay);
             }
             if ((backbeat && step !== drumFill?.omitHat) || (hatPickup && step === 7)) {
-              const hatGain = drumHitGain((backbeat ? 0.025 : 0.015) * drumLevel, 1.2);
+              const hatGain = drumHitGain((backbeat ? 0.025 : 0.015) * drumLevel * HAT_GAIN, 1.2);
               mixSound(left, right, hat, step, hatGain, 0.16);
             }
             for (const hit of fillHits) {
@@ -1501,7 +1506,7 @@ button:focus-visible{text-decoration:underline;text-underline-offset:4px}
         for (const { step, accent, notes, raisedSecond, pan, pickOffset, strength } of pluckEvents) {
           const stroke = Math.random();
           const dynamics = dynamicsRng.choice(PLUCK_DYNAMICS);
-          const gain = (accent ? 0.093 : 0.048) * strength * dynamics;
+          const gain = (accent ? 0.093 : 0.048) * PLUCK_GAIN * strength * dynamics;
           const secondGain = 0.75 + 0.15 * Math.random();
           const spacing = 0.65 * (1 - stroke) + 0.35 * Math.random();
           const secondDelay = 0.006 + 0.007 * spacing;
