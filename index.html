@@ -265,11 +265,12 @@ button:focus-visible{text-decoration:underline;text-underline-offset:4px}
 :root[data-grab]{cursor:var(--grab-cursor)}
 :root[data-grab] :is(button,.restart-choice,.settings-choice),:root[data-grab] .music-volume input,:root[data-grab] #info::backdrop{cursor:inherit}
 .choice{display:block;flex:0 0 var(--fragment-side);width:var(--fragment-side);height:var(--fragment-side);min-width:0;background:#ececec;padding:0;pointer-events:auto;touch-action:none}
-.choice:hover{background:#ddd}.choice.used{background:#d0d0d0;opacity:1}
+.choice:disabled{opacity:1}
+.choice.taken{background:#e4e4e4}
 :root[data-low-brightness] .choice{background:#d8d8d8}
-:root[data-low-brightness] .choice:hover{background:#c9c9c9}
-:root[data-low-brightness] .choice.used{background:#bcbcbc}
+:root[data-low-brightness] .choice.taken{background:#d0d0d0}
 .choice canvas{display:block;width:100%;min-width:0;aspect-ratio:1;image-rendering:pixelated}
+.choice.grab-hover canvas{filter:brightness(1.28)}
 @media(prefers-reduced-motion:reduce){*{scroll-behavior:auto!important}}
 
 #equipment,#equip-bar{position:absolute;inset:0;pointer-events:none}
@@ -4772,7 +4773,7 @@ let enemyTrayOffset=0, minEnemyTrayOffset=0;
 const boardStyle=getComputedStyle(document.documentElement);
 const boardColors={paper:boardStyle.getPropertyValue('--paper').trim(),
   enemy:boardStyle.getPropertyValue('--red').trim(),card:'#343434',cardOutside:'#737373'};
-const upgradeColors={fragment:'#858585',overlap:'#666',countOnCard:'#e4e4e4'};
+const upgradeColors={fragment:'#858585',takenFragment:'#aaa',overlap:'#666',countOnCard:'#e4e4e4'};
 
 function setLowBrightness(enabled) {
   document.documentElement.toggleAttribute('data-low-brightness',enabled);
@@ -6028,7 +6029,7 @@ document.addEventListener('visibilitychange',()=>{
 frame.addEventListener('pointerdown',event=>{
   if (event.button!==0) return;
   if (run.phase==='reward') {
-    if (event.target===canvas||event.target===frame||event.target.closest('#fragments')) grabUpgradeFragment(event);
+    grabUpgradeFragment(event);
     return;
   }
   if (event.target!==frame||!battleReady()||drag) return;
@@ -6135,10 +6136,11 @@ function cursorOverCell(event) {
 }
 function updateGrabCursor(event) {
   if (frame.inert) return;
-  if (event.pointerType!=='mouse') return setGrabVariant(-1);
+  if (event.pointerType!=='mouse') return resetGrabCursor();
   const held=drag||upgradeDrag||event.buttons;
   const dimmed=drag||upgradeDrag||cursorOverCell(event);
   setGrabVariant((held?1:0)+(dimmed?2:0));
+  if (run.phase==='reward') updateFragmentOptionHover(event,held);
 }
 function installGameScrollbars() {
   const thickness=parseFloat(getComputedStyle(cursorRoot).getPropertyValue('--scrollbar-size'));
@@ -6369,6 +6371,7 @@ canvas.addEventListener('keydown',event=>{
 function showInfo(title,content,buttons) {
   cancelBattleUiFadeWaits();
   hideHoverTip();
+  setHoveredFragmentOption(null);
   const target=$('info');
   target.dataset.topic=title;
   $('info-title').textContent=message(title);
@@ -7229,14 +7232,14 @@ function runSettlement(event) {
 }
 $('settle').onclick=runSettlement;
 
-function fragmentThumbnail(cells,left,top,held) {
+function fragmentThumbnail(cells,left,top,taken) {
   const thumb=document.createElement('canvas');
   cursorCells.set(thumb,new Set());
   const side=Math.round(FRAGMENT_TILE_SPAN*unit*pixelRatio);
   thumb.width=side;thumb.height=side;thumb.setAttribute('aria-hidden','true');
   const context=thumb.getContext('2d');
   context.setTransform(pixelRatio,0,0,pixelRatio,0,0);
-  context.fillStyle=dragColor(upgradeColors.fragment,held);
+  context.fillStyle=taken ? upgradeColors.takenFragment : upgradeColors.fragment;
   for (const [x,y] of cells) square(context,left+x,top+y,unit,pixelRatio);
   return thumb;
 }
@@ -7251,12 +7254,14 @@ function fragmentOptionOffset(cells) {
   const {w,h}=bounds(cells);
   return [Math.floor((FRAGMENT_TILE_SPAN-w)/2),Math.floor((FRAGMENT_TILE_SPAN-h)/2)];
 }
-function fragmentGrabAt(event,x,y) {
+function fragmentGrabAt(event,eventTarget=event.target) {
+  if (eventTarget!==canvas&&eventTarget!==frame&&!eventTarget?.closest?.('#fragments')) return null;
+  const [x,y]=point(event,canvas,unit).map(Math.floor);
   const margins=[];
   const {placements}=run.reward;
   for (let i=placements.length-1;i>=0;i--) {
     const {fragment,origin,fragmentCells}=placements[i];
-    const grip=[Math.floor(x)-origin[0],Math.floor(y)-origin[1]];
+    const grip=[x-origin[0],y-origin[1]];
     if (hitCell(fragmentCells,...grip)) return {fragment,grip};
     if (hitCellMargin(fragmentCells,...grip)) margins.push({fragment,grip});
   }
@@ -7278,8 +7283,21 @@ function grabUpgradeFragment(event) {
     event.preventDefault();
     if (potionChoice) {discardPotion();return;}
   }
-  const target=fragmentGrabAt(event,...point(event,canvas,unit));
+  const target=fragmentGrabAt(event);
   if (target) startFragmentDrag(event,target.fragment,target.grip,target.fromOptions);
+}
+let hoveredFragmentOption=null;
+function setHoveredFragmentOption(button) {
+  if (button===hoveredFragmentOption) return;
+  hoveredFragmentOption?.classList.remove('grab-hover');
+  button?.classList.add('grab-hover');
+  hoveredFragmentOption=button;
+}
+function updateFragmentOptionHover(event,held) {
+  if (held||$('info').open) return setHoveredFragmentOption(null);
+  const target=event.type==='pointerup'?document.elementFromPoint(event.clientX,event.clientY):event.target;
+  const hit=target===canvas&&potionChoice ? null : fragmentGrabAt(event,target);
+  setHoveredFragmentOption(hit?.fromOptions ? $('fragments').children[hit.fragment] : null);
 }
 function openUpgrade() {
   upgradeDrag=null;
@@ -7289,16 +7307,19 @@ function openUpgrade() {
 }
 function paintUpgradeOptions() {
   const list=$('fragments');
+  setHoveredFragmentOption(null);
   const usedFragments=new Set(run.reward.placements.map(placement=>placement.fragment));
+  const heldFragment=upgradeDrag?.fromOptions ? upgradeDrag.fragment : null;
   list.replaceChildren(...run.reward.fragments.map((cells,index)=>{
     const [left,top]=fragmentOptionOffset(cells);
     const used=usedFragments.has(index);
+    const taken=used||heldFragment===index;
     const button=document.createElement('button');
     button.type='button';button.className='choice';button.tabIndex=-1;
     button.disabled=used;
     button.setAttribute('aria-label',message('fragmentLabel',used));
-    button.classList.toggle('used',used);
-    button.append(fragmentThumbnail(cells,left,top,upgradeDrag?.fromOptions&&upgradeDrag.fragment===index));
+    button.classList.toggle('taken',taken);
+    button.append(fragmentThumbnail(cells,left,top,taken));
     return button;
   }));
   refresh();
@@ -7357,7 +7378,10 @@ frame.addEventListener('pointercancel',releaseFragment);
 frame.addEventListener('lostpointercapture',releaseFragment);
 document.addEventListener('pointermove',updateGrabCursor,true);
 for (const type of ['pointerdown','pointerup']) document.addEventListener(type,updateGrabCursor);
-const resetGrabCursor=()=>setGrabVariant(-1);
+function resetGrabCursor() {
+  setGrabVariant(-1);
+  setHoveredFragmentOption(null);
+}
 cursorRoot.addEventListener('pointerleave',resetGrabCursor);
 document.addEventListener('pointercancel',resetGrabCursor);
 window.addEventListener('blur',resetGrabCursor);
@@ -7427,14 +7451,13 @@ function applyQuickUpgrades() {
   }
 }
 function drawUpgradeFragment(cells,[x,y],held,occupied,dirty) {
-  const color=dragColor(upgradeColors.fragment,held);
   for (const [u,v] of cells) {
     const xx=x+u, yy=y+v;
     const id=key(xx,yy);
     const overlap=!held&&occupied.has(id);
     occupied.add(id);
     if (dirty&&!dirty.has(id)) continue;
-    ctx.fillStyle=overlap ? upgradeColors.overlap : color;
+    ctx.fillStyle=overlap ? upgradeColors.overlap : upgradeColors.fragment;
     square(ctx,xx,yy,unit,pixelRatio);
   }
 }
