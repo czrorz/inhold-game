@@ -448,8 +448,10 @@ button:focus-visible{text-decoration:underline;text-underline-offset:4px}
     const DRUM_GAIN = 0.9;
     const HAT_GAIN = 0.9;
     const SLOW_NOISE_COEFFICIENT = 0.026;
-    const NOISE_REFERENCE_POWER = noiseBandPower(0.16);
-    const PINK_NOISE_GAIN = Math.sqrt(NOISE_REFERENCE_POWER / pinkNoisePower());
+    const CHORD_HIGHPASS_COEFFICIENT = 1 - Math.exp(-2 * Math.PI * 600 / (RATE / 2));
+    const MODULATOR_LOWPASS_COEFFICIENT = 1 - Math.exp(-2 * Math.PI * 90 / (RATE / 2));
+    // The loop's uniform excitation has variance 1/3.
+    const CHORD_MODULATION_GAIN = 0.30 * Math.sqrt(3 / chordModulatorPower());
     const REST_FADE_BARS = 8;
     const LEFT_FADE_DELAY = 2;
     const DRUM_FADE_DELAY = 4;
@@ -620,6 +622,7 @@ button:focus-visible{text-decoration:underline;text-underline-offset:4px}
 
     function* chords(rng, seed, opening, voicingRng, leftPitchRng, rightPitchRng) {
       let index = opening;
+      const restRng = new PythonRandom([...seedWords(seed), 0x72657374]);
       let harmonySeed = seed;
       let harmonicGains = harmonicGainsForSeed(seed);
       let harmonyRng = new PythonRandom([...seedWords(seed), 0x63686f72]);
@@ -659,6 +662,13 @@ button:focus-visible{text-decoration:underline;text-underline-offset:4px}
             endingBar = Math.max(2, length - voicingRng.integer(2, 3));
           }
         }
+        // Leave a full bar for the voice to return before the chord ending.
+        const lastRestBar = endingBar - 2;
+        let restNote, nextRestBar;
+        if (lastRestBar >= 1 && restRng.random() < 1 / 3) {
+          restNote = chord[restRng.integer(2, chord.length - 1)];
+          nextRestBar = restRng.integer(1, lastRestBar);
+        }
         const leftPitchChances = pluckPitchChances(leftPitchRng, length);
         const rightPitchChances = pluckPitchChances(rightPitchRng, length);
         for (let bar = 0; bar < length; bar++) {
@@ -674,11 +684,14 @@ button:focus-visible{text-decoration:underline;text-underline-offset:4px}
             }
           }
           const atEnding = bar >= endingBar;
+          const voiceRests = bar === nextRestBar && bar <= lastRestBar;
+          if (voiceRests) nextRestBar += restRng.integer(2, 3);
           yield {
             chord: atEnding ? endingChord : chord,
             voicing: atEnding ? endingVoicing : chord,
             accentNotes: atEnding ? endingAccents : accentNotes,
             voiceLevels,
+            restingNote: voiceRests ? restNote : undefined,
             thinningNote: bar === endingBar ? thinningNote : undefined,
             harmonicGains: chordGains,
             startsChord: bar === 0,
@@ -924,7 +937,7 @@ button:focus-visible{text-decoration:underline;text-underline-offset:4px}
       fadeBetweenBeats(0, 1.5), fadeBetweenBeats(0.5, 3), fadeBetweenBeats(0.25, 2.25),
     ];
 
-    function chordTables(chord, accentNotes, voiceLevels, colorAmount, time, motion, harmonicGains, { tables, waveforms }) {
+    function chordTables(chord, accentNotes, voiceLevels, colorAmount, time, motion, harmonicGains, { tables, waveforms }, restingNote) {
       const bands = new Map();
       for (const note of chord) {
         for (const offset of OFFSETS) {
@@ -937,6 +950,7 @@ button:focus-visible{text-decoration:underline;text-underline-offset:4px}
       const colorGain = CHORD_COLOR_GAIN ** colorAmount;
       tables.clear();
       for (const [slot, note] of chord.entries()) {
+        if (note === restingNote) continue;
         const level = voiceLevels.get(note) * swell;
         const isLowVoice = note <= 50;
         const weights = isLowVoice ? [0.46, 0.52, 0.36, 0.28] : [0.56, 0.42, 0.30, 0.19];
@@ -1196,12 +1210,6 @@ button:focus-visible{text-decoration:underline;text-underline-offset:4px}
       return progress < 1 ? Math.cos(progress * Math.PI / 2) : 0;
     }
 
-    function noiseBandPower(fast) {
-      // Variance of the difference between two one-pole filters fed by the same noise.
-      const slow = SLOW_NOISE_COEFFICIENT;
-      return fast / (2 - fast) + slow / (2 - slow) - 2 * fast * slow / (fast + slow - fast * slow);
-    }
-
     function halfRateCoefficient(coefficient) {
       // Preserve the filter time constant at half the sample rate.
       return coefficient * (2 - coefficient);
@@ -1227,20 +1235,18 @@ button:focus-visible{text-decoration:underline;text-underline-offset:4px}
       };
     }
 
-    function pinkNoisePower() {
-      // Average impulse-response power across generated samples and interpolated midpoints.
+    function chordModulatorPower() {
       const pink = createPinkNoiseFilter();
-      let previous = 0, power = 0;
+      let modulator = 0, modulatorPower = 0;
       for (let i = 0; i < 2048; i++) {
         const sample = pink(i === 0 ? 1 : 0);
-        const midpoint = 0.5 * (previous + sample);
-        power += sample * sample + midpoint * midpoint;
-        previous = sample;
+        modulator += MODULATOR_LOWPASS_COEFFICIENT * (sample - modulator);
+        modulatorPower += modulator * modulator;
       }
-      return 0.5 * power;
+      return modulatorPower;
     }
 
-    function createPinkNoiseLoop(rng) {
+    function createChordModulationLoop(rng) {
       const sampleRate = RATE / 2;
       const pink = createPinkNoiseFilter();
       const nextSample = () => pink((rng.uint32() >>> 16) / 32768 - 1);
@@ -1249,6 +1255,15 @@ button:focus-visible{text-decoration:underline;text-underline-offset:4px}
       for (let i = 0; i < crossfadeFrames; i++) {
         const angle = (Math.PI / 2) * i / (crossfadeFrames - 1);
         loop[i] = nextSample() * Math.cos(angle) + loop[i] * Math.sin(angle);
+      }
+      // Start the low-pass from the loop tail so its output is continuous at the wrap.
+      let modulator = 0;
+      for (let i = loop.length - crossfadeFrames; i < loop.length; i++) {
+        modulator += MODULATOR_LOWPASS_COEFFICIENT * (loop[i] - modulator);
+      }
+      for (let i = 0; i < loop.length; i++) {
+        modulator += MODULATOR_LOWPASS_COEFFICIENT * (loop[i] - modulator);
+        loop[i] = modulator * CHORD_MODULATION_GAIN;
       }
       return loop;
     }
@@ -1277,7 +1292,7 @@ button:focus-visible{text-decoration:underline;text-underline-offset:4px}
     }) {
       const rng = new PythonRandom(seedWords(seed));
       const toneRng = new PythonRandom(toneKey);
-      const noiseLoop = createPinkNoiseLoop(new PythonRandom(noiseKey));
+      const modulationLoop = createChordModulationLoop(new PythonRandom(noiseKey));
       const mixGainPlan = mixGains();
       const dynamicsRng = new PythonRandom(dynamicsKey);
       const opening = Math.floor(Math.random() * CHORDS.length);
@@ -1345,7 +1360,6 @@ button:focus-visible{text-decoration:underline;text-underline-offset:4px}
       }));
       const change = new Float64Array(TABLE_SIZE + 1);
       let mixGain = 1;
-      let previousNoiseLevel = 0;
       let bar = 0;
       let chordsUntilVibrato = 3 + Math.floor(Math.random() * 4);
       let vibrato;
@@ -1368,11 +1382,12 @@ button:focus-visible{text-decoration:underline;text-underline-offset:4px}
       let leftEntry = newPluckEntry();
       let rightEntry = newPluckEntry();
       let replyCredit = 0.5;
-      let noiseIndex = 0, previousNoiseSample = noiseLoop.at(-1);
+      let modulationIndex = 0;
       let previousChordL = 0, previousChordR = 0;
+      let chordLow = 0;
 
       return function nextBar(left, right) {
-        const { chord, voicing, accentNotes, voiceLevels, thinningNote, harmonicGains, startsChord, leftPitchChance, rightPitchChance } = harmony.next().value;
+        const { chord, voicing, accentNotes, voiceLevels, thinningNote, restingNote, harmonicGains, startsChord, leftPitchChance, rightPitchChance } = harmony.next().value;
         if (startsChord && chordsUntilVibrato-- === 0) {
           chordsUntilVibrato = 3 + Math.floor(Math.random() * 4);
           const start = bar * FRAMES + Math.round((2 + Math.random()) * RATE);
@@ -1402,28 +1417,25 @@ button:focus-visible{text-decoration:underline;text-underline-offset:4px}
         const time = (bar + 1) * FRAMES / RATE;
         const voicedAccents = accentNotes.map(note => voicing.includes(note) ? note : note + 12);
         if (startsChord) colorAmount = 0.25 + 0.75 * Math.random();
-        const tables = chordTables(voicing, voicedAccents, voiceLevels, colorAmount, time, motion, harmonicGains, tableBanks[bar % 2]);
+        const tables = chordTables(voicing, voicedAccents, voiceLevels, colorAmount, time, motion, harmonicGains, tableBanks[bar % 2], restingNote);
         mixChord(left, right, tables, tableBanks[(bar + 1) % 2].tables, bar, change, vibrato, thinningNote);
 
-        const noiseLevel = 0.02 + 0.005 * softTriangle(time / 14 + 0.37);
-        const noiseGain = PINK_NOISE_GAIN * previousNoiseLevel;
-        const noiseGainDelta = PINK_NOISE_GAIN * (noiseLevel - previousNoiseLevel);
         for (let i = 0; i < FRAMES; i += 2) {
-          const chordL = left[i + 1], chordR = right[i + 1];
-          const noise = noiseLoop[noiseIndex++];
-          if (noiseIndex === noiseLoop.length) noiseIndex = 0;
-          const midpoint = 0.5 * (previousNoiseSample + noise);
-          const evenNoise = midpoint * (noiseGain + noiseGainDelta * fade[i]);
-          const oddNoise = noise * (noiseGain + noiseGainDelta * fade[i + 1]);
-          left[i] = 0.5 * (previousChordL + chordL) + evenNoise;
-          right[i] = 0.5 * (previousChordR + chordR) + evenNoise;
-          left[i + 1] = chordL + oddNoise;
-          right[i + 1] = chordR + oddNoise;
+          let chordL = left[i + 1], chordR = right[i + 1];
+          const modulation = modulationLoop[modulationIndex++];
+          if (modulationIndex === modulationLoop.length) modulationIndex = 0;
+          const chordMid = 0.5 * (chordL + chordR);
+          chordLow += CHORD_HIGHPASS_COEFFICIENT * (chordMid - chordLow);
+          const texture = (chordMid - chordLow) * modulation;
+          chordL += texture;
+          chordR += texture;
+          left[i] = 0.5 * (previousChordL + chordL);
+          right[i] = 0.5 * (previousChordR + chordR);
+          left[i + 1] = chordL;
+          right[i + 1] = chordR;
           previousChordL = chordL;
           previousChordR = chordR;
-          previousNoiseSample = noise;
         }
-        previousNoiseLevel = noiseLevel;
 
         const leftEntered = bar >= firstLeftBar;
         const drumsEntered = bar >= firstDrumBar;
@@ -6414,7 +6426,7 @@ function stopMusic() {
   if (!session) return;
   musicSession=null;
   clearTimeout(session.timer);
-  clearTimeout(session.pauseTimer);
+  clearTimeout(session.fadeTimer);
   if (session.volumeFrame) cancelAnimationFrame(session.volumeFrame);
   const {worker,context}=session;
   if (worker) {
@@ -6425,7 +6437,10 @@ function stopMusic() {
   if (session.url) URL.revokeObjectURL(session.url);
   if (context) {
     context.onstatechange=null;
-    context.close().catch(()=>{});
+    const close=()=>context.close().catch(()=>{});
+    if (context.state==='running'&&session.nextTime>context.currentTime) {
+      afterMusicFade(session,fadeMusic(session,0),close);
+    } else close();
   }
 }
 
@@ -6461,13 +6476,9 @@ function scheduleMusicBar(session,audio) {
   const end=start+audio.duration;
   const fadeOutStart=end-MUSIC_BUFFER_FADE;
   const previous=session.bufferTail;
-  const joined=previous?.end===start&&context.currentTime<previous.fadeOutStart;
-  if (joined) previous.gain.cancelScheduledValues(previous.fadeOutStart);
-
   const envelope=context.createGain();
   const {gain}=envelope;
-  // Leave the tail fade in place until a contiguous successor is actually queued.
-  if (previous&&!joined) {
+  if (previous) {
     gain.setValueAtTime(0,start);
     gain.linearRampToValueAtTime(1,start+MUSIC_BUFFER_FADE);
   }
@@ -6481,6 +6492,11 @@ function scheduleMusicBar(session,audio) {
   source.onended=()=>{source.disconnect();envelope.disconnect();};
   source.start(start);
   source.stop(end);
+  // Bypass both edge fades only after the successor is queued and the tail is still at unity.
+  if (previous?.end===start&&context.currentTime<previous.fadeOutStart) {
+    gain.setValueAtTime(1,start);
+    previous.gain.cancelScheduledValues(previous.fadeOutStart);
+  }
   session.bufferTail={end,fadeOutStart,gain};
   session.nextTime=end;
 }
@@ -6503,17 +6519,14 @@ function fadeMusic(session,volume,start=session.context.currentTime) {
   return end;
 }
 
-function pauseMusicAfterFade(session,end,revision) {
-  if (musicSession!==session||revision!==session.playbackRevision) return;
+function afterMusicFade(session,end,finish) {
   const {context}=session;
   const delay=(end-context.currentTime)*1000;
   if (delay>0&&context.state==='running') {
-    session.pauseTimer=setTimeout(()=>pauseMusicAfterFade(session,end,revision),Math.max(4,Math.ceil(delay)));
+    session.fadeTimer=setTimeout(()=>afterMusicFade(session,end,finish),Math.max(4,Math.ceil(delay)));
     return;
   }
-  context.suspend().catch(error=>{
-    if (revision===session.playbackRevision) failMusic(session,error);
-  });
+  finish();
 }
 
 async function startMusic() {
@@ -6598,7 +6611,7 @@ async function setMusicPlayback(enabled) {
   }
   const {context}=session;
   const revision=++session.playbackRevision;
-  clearTimeout(session.pauseTimer);
+  clearTimeout(session.fadeTimer);
   try {
     if (enabled) {
       if (session.nextTime) fadeMusic(session,musicVolume);
@@ -6606,7 +6619,12 @@ async function setMusicPlayback(enabled) {
       if (revision===session.playbackRevision) requestMusicBar(session);
     } else {
       clearTimeout(session.timer);
-      if (session.nextTime) pauseMusicAfterFade(session,fadeMusic(session,0),revision);
+      if (session.nextTime) afterMusicFade(session,fadeMusic(session,0),()=>{
+        if (musicSession!==session||revision!==session.playbackRevision) return;
+        context.suspend().catch(error=>{
+          if (revision===session.playbackRevision) failMusic(session,error);
+        });
+      });
       else await context.suspend();
     }
   } catch (error) {
