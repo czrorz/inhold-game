@@ -845,9 +845,9 @@ button:focus-visible{text-decoration:underline;text-underline-offset:4px}
       return 1 - 4 * Math.abs(phase % 1 - 0.5);
     }
 
-    function softTriangle(phase) {
+    function softTriangle(phase, amount = 0.5) {
       const triangle = triangleWave(phase);
-      return triangle * (1.5 - 0.5 * triangle * triangle);
+      return triangle * (1 + amount - amount * triangle * triangle);
     }
 
     const fundamentalBasis = Array.from({ length: TABLE_SIZE }, (_, i) => {
@@ -879,8 +879,9 @@ button:focus-visible{text-decoration:underline;text-underline-offset:4px}
     }
 
     const bassComponents = createChordComponents(triangleWave);
-    const softComponents = createChordComponents(softTriangle, phase => {
-      const base = softTriangle(phase);
+    const chordTriangle = phase => softTriangle(phase, 0.4);
+    const softComponents = createChordComponents(chordTriangle, phase => {
+      const base = chordTriangle(phase);
       return 0.30 * Math.tanh(1.9 * base) + 0.70 * base;
     });
 
